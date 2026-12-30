@@ -1,0 +1,10 @@
+[package]
+name = "arcticstrap"
+description = "Desktop application for supported Roblox Player workflows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+arcticstrap-core = { path = "../arcticstrap-core" }
+tracing.workspace = true
