@@ -65,7 +65,7 @@ impl ApplicationRuntime {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        let mut state = self
+        let state = self
             .state
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -118,11 +118,13 @@ impl ApplicationRuntime {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        for (index, service) in services.iter_mut().enumerate() {
-            if let Err(error) = service.start() {
+        for index in 0..services.len() {
+            let start_result = services[index].start();
+            if let Err(error) = start_result {
+                let failed_service_name = services[index].name().to_owned();
                 let mut cleanup_errors = Vec::new();
-                if let Err(cleanup_error) = service.shutdown() {
-                    cleanup_errors.push(format!("{}: {cleanup_error}", service.name()));
+                if let Err(cleanup_error) = services[index].shutdown() {
+                    cleanup_errors.push(format!("{failed_service_name}: {cleanup_error}"));
                 }
                 for previous_index in (0..index).rev() {
                     if started_services[previous_index] {
@@ -148,7 +150,7 @@ impl ApplicationRuntime {
                     .write()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = RuntimeState::Failed;
                 return Err(FoundationError::Service {
-                    name: service.name().to_owned(),
+                    name: failed_service_name,
                     message,
                 });
             }

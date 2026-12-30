@@ -147,7 +147,7 @@ impl CustomizationStore {
                         "could not parse appearance profile: {primary}"
                     ))
                 })?;
-                let profile = serde_json::from_slice(&bytes)?;
+                let profile: AppearanceProfile = serde_json::from_slice(&bytes)?;
                 profile.validate()?;
                 if profile.name != name {
                     return Err(FoundationError::Customization(

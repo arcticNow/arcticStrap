@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "windows")]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -933,7 +934,7 @@ impl RobloxManager {
         source: RobloxPackageSource,
         cancellation: CancellationToken,
     ) -> FoundationResult<u64> {
-        if Self::preferred_installation(&Self::discover_default()?).is_none() {
+        if Self::preferred_installation(&self.discover_default()?).is_none() {
             return Err(FoundationError::Roblox(
                 "no complete Roblox Player installation was found to update".into(),
             ));
@@ -955,7 +956,7 @@ impl RobloxManager {
         source: RobloxPackageSource,
         cancellation: CancellationToken,
     ) -> FoundationResult<u64> {
-        if Self::discover_default()?.is_empty() {
+        if self.discover_default()?.is_empty() {
             return Err(FoundationError::Roblox(
                 "no Roblox Player installation was found to repair".into(),
             ));

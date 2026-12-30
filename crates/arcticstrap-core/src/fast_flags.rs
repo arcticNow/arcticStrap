@@ -527,7 +527,7 @@ mod tests {
 
     #[test]
     fn typed_flags_require_allowlist_or_explicit_unverified_choice() {
-        let store = store("validation", &["FFlagExample"]);
+        let mut store = store("validation", &["FFlagExample"]);
         store.create_profile("default").unwrap();
         assert!(store
             .set_flag("FFlagExample", Value::Bool(true), false)
@@ -567,7 +567,7 @@ mod tests {
         let mut catalog = FastFlagCatalog::from_names(["FFlagA".into(), "FFlagB".into()]);
         catalog.mark_incompatible("FFlagA", "one-choice");
         catalog.mark_incompatible("FFlagB", "one-choice");
-        let store = FastFlagStore::new(
+        let mut store = FastFlagStore::new(
             std::env::temp_dir().join(format!(
                 "arcticstrap-flags-conflicts-{}",
                 std::process::id()

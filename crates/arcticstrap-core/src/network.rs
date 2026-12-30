@@ -245,7 +245,7 @@ impl Ane {
         }
 
         let key = cache_key(&request);
-        if let Some(ttl) = ttl {
+        if ttl.is_some() {
             if let Some(entry) = self.cache.read().await.get(&key).cloned() {
                 if entry.expires_at > Instant::now() {
                     self.diagnostics.write().await.cache_hits += 1;
@@ -512,7 +512,7 @@ impl Ane {
 
         let file_id = DOWNLOAD_FILE_ID.fetch_add(1, Ordering::Relaxed);
         let suffix = format!("download-{}-{file_id}", std::process::id());
-        let temporary =
+        let mut temporary =
             TemporaryDownload::new(options.destination.with_extension(format!("{suffix}.tmp")));
         let mut file = tokio::fs::File::create(&temporary.path)
             .await
@@ -533,7 +533,7 @@ impl Ane {
                 return Err(FoundationError::Network("download cancelled".into()));
             }
         } {
-            let chunk = chunk_result.map_err(|error| {
+            let chunk = chunk_result.map_err(|_error| {
                 FoundationError::Network(format!(
                     "download stream failed for {}",
                     sanitized_url(&request.url)

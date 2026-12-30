@@ -151,7 +151,7 @@ impl ConfigStore {
             })?;
         }
 
-        let data = serde_json::to_vec_pretty(config).map_err(|error| {
+        let data = serde_json::to_vec_pretty(&config).map_err(|error| {
             FoundationError::Configuration(format!("could not serialize configuration: {error}"))
         })?;
 

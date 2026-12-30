@@ -58,7 +58,4 @@ pub enum FoundationError {
 
     #[error("diagnostics error: {0}")]
     Diagnostics(String),
-
-    #[error("diagnostics I/O error: {0}")]
-    DiagnosticsIo(#[from] std::io::Error),
 }
