@@ -1,18 +1,22 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use reqwest::{Client, Method, Proxy, StatusCode, Url};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex, RwLock, Semaphore};
+use tokio::sync::{Mutex, Notify, RwLock};
 use tokio_util::sync::CancellationToken;
 
 use crate::{FoundationError, FoundationResult};
 
 static DOWNLOAD_FILE_ID: AtomicU64 = AtomicU64::new(1);
+static REQUEST_WAITER_ID: AtomicU64 = AtomicU64::new(1);
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CACHE_ENTRIES: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RequestPriority {
@@ -48,13 +52,28 @@ impl Default for NetworkConfig {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct NetworkRequest {
     pub url: Url,
     pub method: Method,
     pub priority: RequestPriority,
     pub headers: HashMap<String, String>,
     pub body: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for NetworkRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut header_names: Vec<_> = self.headers.keys().collect();
+        header_names.sort();
+        formatter
+            .debug_struct("NetworkRequest")
+            .field("url", &sanitized_url(&self.url))
+            .field("method", &self.method)
+            .field("priority", &self.priority)
+            .field("header_names", &header_names)
+            .field("body_bytes", &self.body.as_ref().map(Vec::len))
+            .finish()
+    }
 }
 
 impl NetworkRequest {
@@ -87,11 +106,22 @@ impl NetworkRequest {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct NetworkResponse {
     pub status: StatusCode,
     pub headers: HashMap<String, String>,
     pub bytes: Vec<u8>,
+}
+
+impl fmt::Debug for NetworkResponse {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("NetworkResponse")
+            .field("status", &self.status)
+            .field("header_count", &self.headers.len())
+            .field("body_bytes", &self.bytes.len())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -124,14 +154,115 @@ struct CacheEntry {
     response: NetworkResponse,
 }
 
+struct RequestWaiter {
+    id: u64,
+    priority: RequestPriority,
+}
+
+struct RequestScheduler {
+    max_concurrency: usize,
+    max_queued_requests: usize,
+    active: AtomicUsize,
+    waiters: Mutex<Vec<RequestWaiter>>,
+    changed: Notify,
+}
+
+struct RequestPermit {
+    scheduler: Arc<RequestScheduler>,
+}
+
+impl RequestScheduler {
+    fn new(max_concurrency: usize, max_queued_requests: usize) -> Self {
+        Self {
+            max_concurrency,
+            max_queued_requests,
+            active: AtomicUsize::new(0),
+            waiters: Mutex::new(Vec::new()),
+            changed: Notify::new(),
+        }
+    }
+
+    async fn acquire(
+        self: &Arc<Self>,
+        priority: RequestPriority,
+        cancellation: &CancellationToken,
+    ) -> FoundationResult<RequestPermit> {
+        let id = REQUEST_WAITER_ID.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut waiters = self.waiters.lock().await;
+            if cancellation.is_cancelled() {
+                return Err(FoundationError::Network("network request cancelled".into()));
+            }
+            if self.active.load(Ordering::Acquire) < self.max_concurrency && waiters.is_empty() {
+                self.active.fetch_add(1, Ordering::AcqRel);
+                return Ok(RequestPermit {
+                    scheduler: self.clone(),
+                });
+            }
+            if waiters.len() >= self.max_queued_requests {
+                return Err(FoundationError::Network(
+                    "network request queue is full".into(),
+                ));
+            }
+            waiters.push(RequestWaiter { id, priority });
+            waiters.sort_by(|left, right| {
+                right
+                    .priority
+                    .cmp(&left.priority)
+                    .then_with(|| left.id.cmp(&right.id))
+            });
+        }
+        self.changed.notify_waiters();
+
+        loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut waiters = self.waiters.lock().await;
+                if cancellation.is_cancelled() {
+                    waiters.retain(|waiter| waiter.id != id);
+                    self.changed.notify_waiters();
+                    return Err(FoundationError::Network("network request cancelled".into()));
+                }
+                if waiters.first().is_some_and(|waiter| waiter.id == id)
+                    && self.active.load(Ordering::Acquire) < self.max_concurrency
+                {
+                    waiters.remove(0);
+                    self.active.fetch_add(1, Ordering::AcqRel);
+                    return Ok(RequestPermit {
+                        scheduler: self.clone(),
+                    });
+                }
+            }
+            tokio::select! {
+                _ = notified => {}
+                _ = cancellation.cancelled() => {
+                    let mut waiters = self.waiters.lock().await;
+                    waiters.retain(|waiter| waiter.id != id);
+                    drop(waiters);
+                    self.changed.notify_waiters();
+                    return Err(FoundationError::Network("network request cancelled".into()));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for RequestPermit {
+    fn drop(&mut self) {
+        self.scheduler.active.fetch_sub(1, Ordering::AcqRel);
+        self.scheduler.changed.notify_waiters();
+    }
+}
+
 #[derive(Clone)]
 pub struct Ane {
     client: Client,
     config: NetworkConfig,
-    semaphore: Arc<Semaphore>,
+    scheduler: Arc<RequestScheduler>,
     cache: Arc<RwLock<HashMap<String, CacheEntry>>>,
     diagnostics: Arc<RwLock<NetworkDiagnostics>>,
-    queue: Arc<Mutex<Vec<NetworkRequest>>>,
 }
 
 impl Ane {
@@ -175,15 +306,17 @@ impl Ane {
         let client = builder.build().map_err(|error| {
             FoundationError::Network(format!("could not initialize HTTP client: {error}"))
         })?;
-        let max_concurrency = config.max_concurrency;
+        let scheduler = Arc::new(RequestScheduler::new(
+            config.max_concurrency,
+            config.max_queued_requests,
+        ));
 
         Ok(Self {
             client,
             config,
-            semaphore: Arc::new(Semaphore::new(max_concurrency)),
+            scheduler,
             cache: Arc::new(RwLock::new(HashMap::new())),
             diagnostics: Arc::new(RwLock::new(NetworkDiagnostics::default())),
-            queue: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -199,26 +332,7 @@ impl Ane {
         cancellation: CancellationToken,
     ) -> FoundationResult<NetworkResponse> {
         let request = NetworkRequest::get(url)?;
-        let key = cache_key(&request);
-
-        if let Some(entry) = self.cache.read().await.get(&key).cloned() {
-            if entry.expires_at > Instant::now() {
-                self.diagnostics.write().await.cache_hits += 1;
-                return Ok(entry.response);
-            }
-            self.cache.write().await.remove(&key);
-        }
-
-        self.diagnostics.write().await.cache_misses += 1;
-        let response = self.request(request, cancellation, None).await?;
-        self.cache.write().await.insert(
-            key,
-            CacheEntry {
-                expires_at: Instant::now() + ttl,
-                response: response.clone(),
-            },
-        );
-        Ok(response)
+        self.request(request, cancellation, Some(ttl)).await
     }
 
     pub async fn invalidate_cache(&self, url: impl AsRef<str>) -> FoundationResult<()> {
@@ -238,13 +352,17 @@ impl Ane {
         cancellation: CancellationToken,
         ttl: Option<Duration>,
     ) -> FoundationResult<NetworkResponse> {
-        if request.url.scheme() != "https" {
+        if request.url.scheme() != "https"
+            || !request.url.username().is_empty()
+            || request.url.password().is_some()
+        {
             return Err(FoundationError::Network(
-                "only HTTPS URLs are accepted".into(),
+                "requests require HTTPS URLs without embedded credentials".into(),
             ));
         }
 
         let key = cache_key(&request);
+        let ttl = ttl.filter(|_| is_cacheable_method(&request.method));
         if ttl.is_some() {
             if let Some(entry) = self.cache.read().await.get(&key).cloned() {
                 if entry.expires_at > Instant::now() {
@@ -256,14 +374,10 @@ impl Ane {
             self.diagnostics.write().await.cache_misses += 1;
         }
 
-        let permit = tokio::select! {
-            result = self.semaphore.clone().acquire_owned() => {
-                result.map_err(|_| FoundationError::Network("network concurrency limiter closed".into()))?
-            }
-            _ = cancellation.cancelled() => {
-                return Err(FoundationError::Network("network request cancelled".into()));
-            }
-        };
+        let _permit = self
+            .scheduler
+            .acquire(request.priority, &cancellation)
+            .await?;
 
         let mut builder = self
             .client
@@ -322,19 +436,35 @@ impl Ane {
                             url: sanitized_url(&request.url),
                         });
                     }
-                    let bytes = tokio::select! {
-                        result = http_response.bytes() => {
-                        result.map_err(|_| FoundationError::Network(format!("could not read response body from {}", sanitized_url(&request.url))))?
-                        }
+                    if http_response
+                        .content_length()
+                        .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
+                    {
+                        return Err(FoundationError::Network(
+                            "response exceeds the configured maximum size".into(),
+                        ));
+                    }
+                    let mut body = Vec::new();
+                    let mut stream = http_response.bytes_stream();
+                    while let Some(chunk_result) = tokio::select! {
+                        chunk = stream.next() => chunk,
                         _ = cancellation.cancelled() => {
                             return Err(FoundationError::Network("network request cancelled".into()));
                         }
-                    };
+                    } {
+                        let chunk = chunk_result.map_err(|_| {
+                            FoundationError::Network(format!(
+                                "could not read response body from {}",
+                                sanitized_url(&request.url)
+                            ))
+                        })?;
+                        append_bounded_response_chunk(&mut body, &chunk)?;
+                    }
 
                     response = Some(NetworkResponse {
                         status,
                         headers,
-                        bytes: bytes.to_vec(),
+                        bytes: body,
                     });
                     break;
                 }
@@ -362,13 +492,18 @@ impl Ane {
             }
         }
 
-        drop(permit);
-
         let response = response
             .ok_or_else(|| FoundationError::Network("request exhausted retry attempts".into()))?;
 
         if let Some(ttl) = ttl {
-            self.cache.write().await.insert(
+            let mut cache = self.cache.write().await;
+            cache.retain(|_, entry| entry.expires_at > Instant::now());
+            if cache.len() >= MAX_CACHE_ENTRIES && !cache.contains_key(&key) {
+                if let Some(expired_or_oldest) = cache.keys().next().cloned() {
+                    cache.remove(&expired_or_oldest);
+                }
+            }
+            cache.insert(
                 key,
                 CacheEntry {
                     expires_at: Instant::now() + ttl,
@@ -390,10 +525,42 @@ impl Ane {
             .await
     }
 
+    pub async fn download_with_priority(
+        &self,
+        url: impl AsRef<str>,
+        options: DownloadOptions,
+        priority: RequestPriority,
+        cancellation: CancellationToken,
+    ) -> FoundationResult<PathBuf> {
+        self.download_with_priority_and_progress(url, options, priority, cancellation, |_| {})
+            .await
+    }
+
     pub async fn download_with_progress<F>(
         &self,
         url: impl AsRef<str>,
         options: DownloadOptions,
+        cancellation: CancellationToken,
+        progress: F,
+    ) -> FoundationResult<PathBuf>
+    where
+        F: FnMut(DownloadProgress) + Send,
+    {
+        self.download_with_priority_and_progress(
+            url,
+            options,
+            RequestPriority::Normal,
+            cancellation,
+            progress,
+        )
+        .await
+    }
+
+    pub async fn download_with_priority_and_progress<F>(
+        &self,
+        url: impl AsRef<str>,
+        options: DownloadOptions,
+        priority: RequestPriority,
         cancellation: CancellationToken,
         mut progress: F,
     ) -> FoundationResult<PathBuf>
@@ -401,20 +568,16 @@ impl Ane {
         F: FnMut(DownloadProgress) + Send,
     {
         let request = NetworkRequest::get(url)?;
-        if request.url.scheme() != "https" {
+        if request.url.scheme() != "https"
+            || !request.url.username().is_empty()
+            || request.url.password().is_some()
+        {
             return Err(FoundationError::Network(
-                "only HTTPS URLs are accepted".into(),
+                "downloads require HTTPS URLs without embedded credentials".into(),
             ));
         }
 
-        let permit = tokio::select! {
-            result = self.semaphore.clone().acquire_owned() => {
-                result.map_err(|_| FoundationError::Network("network concurrency limiter closed".into()))?
-            }
-            _ = cancellation.cancelled() => {
-                return Err(FoundationError::Network("download cancelled".into()));
-            }
-        };
+        let _permit = self.scheduler.acquire(priority, &cancellation).await?;
 
         let mut http_response = None;
         let mut retry_delay = self.config.initial_retry_delay;
@@ -512,15 +675,18 @@ impl Ane {
 
         let file_id = DOWNLOAD_FILE_ID.fetch_add(1, Ordering::Relaxed);
         let suffix = format!("download-{}-{file_id}", std::process::id());
-        let mut temporary =
-            TemporaryDownload::new(options.destination.with_extension(format!("{suffix}.tmp")));
-        let mut file = tokio::fs::File::create(&temporary.path)
+        let temporary_path = options.destination.with_extension(format!("{suffix}.tmp"));
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary_path)
             .await
             .map_err(|error| {
                 FoundationError::Network(format!(
                     "could not create temporary download file: {error}"
                 ))
             })?;
+        let mut temporary = TemporaryDownload::new(temporary_path);
 
         let total_bytes = http_response.content_length();
         let mut stream = http_response.bytes_stream();
@@ -620,29 +786,11 @@ impl Ane {
             diagnostics.downloads += 1;
             diagnostics.bytes_downloaded = diagnostics.bytes_downloaded.saturating_add(received);
         }
-        drop(permit);
         Ok(options.destination)
     }
 
     pub async fn diagnostics(&self) -> NetworkDiagnostics {
         self.diagnostics.read().await.clone()
-    }
-
-    pub async fn enqueue(&self, request: NetworkRequest) -> FoundationResult<()> {
-        let mut queue = self.queue.lock().await;
-        if queue.len() >= self.config.max_queued_requests {
-            return Err(FoundationError::Network(
-                "network request queue is full".into(),
-            ));
-        }
-        queue.push(request);
-        queue.sort_by(|left, right| right.priority.cmp(&left.priority));
-        Ok(())
-    }
-
-    pub async fn dequeue(&self) -> Option<NetworkRequest> {
-        let mut queue = self.queue.lock().await;
-        (!queue.is_empty()).then(|| queue.remove(0))
     }
 }
 
@@ -653,6 +801,10 @@ fn is_retryable_status(status: StatusCode) -> bool {
 }
 
 fn is_retryable_method(method: &Method) -> bool {
+    method == Method::GET || method == Method::HEAD
+}
+
+fn is_cacheable_method(method: &Method) -> bool {
     method == Method::GET || method == Method::HEAD
 }
 
@@ -705,20 +857,39 @@ impl Drop for TemporaryDownload {
 
 fn cache_key(request: &NetworkRequest) -> String {
     let mut digest = Sha256::new();
-    digest.update(request.method.as_str().as_bytes());
-    digest.update(request.url.as_str().as_bytes());
+    update_cache_field(&mut digest, request.method.as_str().as_bytes());
+    update_cache_field(&mut digest, request.url.as_str().as_bytes());
 
     let mut headers: Vec<_> = request.headers.iter().collect();
     headers.sort_by(|left, right| left.0.cmp(right.0));
+    digest.update((headers.len() as u64).to_be_bytes());
     for (name, value) in headers {
-        digest.update(name.as_bytes());
-        digest.update(value.as_bytes());
+        update_cache_field(&mut digest, name.as_bytes());
+        update_cache_field(&mut digest, value.as_bytes());
     }
     if let Some(body) = &request.body {
-        digest.update(body);
+        digest.update([1]);
+        update_cache_field(&mut digest, body);
+    } else {
+        digest.update([0]);
     }
 
     format!("{:x}", digest.finalize())
+}
+
+fn update_cache_field(digest: &mut Sha256, value: &[u8]) {
+    digest.update((value.len() as u64).to_be_bytes());
+    digest.update(value);
+}
+
+fn append_bounded_response_chunk(body: &mut Vec<u8>, chunk: &[u8]) -> FoundationResult<()> {
+    if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+        return Err(FoundationError::Network(
+            "response exceeds the configured maximum size".into(),
+        ));
+    }
+    body.extend_from_slice(chunk);
+    Ok(())
 }
 
 fn sanitized_url(url: &Url) -> String {
@@ -736,12 +907,16 @@ mod tests {
 
     #[test]
     fn network_config_rejects_zero_limits() {
-        let mut config = NetworkConfig::default();
-        config.max_concurrency = 0;
+        let config = NetworkConfig {
+            max_concurrency: 0,
+            ..NetworkConfig::default()
+        };
         assert!(Ane::new(config).is_err());
 
-        let mut config = NetworkConfig::default();
-        config.max_queued_requests = 0;
+        let config = NetworkConfig {
+            max_queued_requests: 0,
+            ..NetworkConfig::default()
+        };
         assert!(Ane::new(config).is_err());
     }
 
@@ -764,6 +939,21 @@ mod tests {
 
         assert_ne!(cache_key(&base), cache_key(&changed_header));
         assert_ne!(cache_key(&base), cache_key(&changed_body));
+    }
+
+    #[test]
+    fn cache_key_distinguishes_header_boundaries_and_body_presence() {
+        let first = NetworkRequest::get("https://example.com/api")
+            .unwrap()
+            .header("a", "bc");
+        let second = NetworkRequest::get("https://example.com/api")
+            .unwrap()
+            .header("ab", "c");
+        assert_ne!(cache_key(&first), cache_key(&second));
+
+        let mut with_empty_body = first.clone();
+        with_empty_body.body = Some(Vec::new());
+        assert_ne!(cache_key(&first), cache_key(&with_empty_body));
     }
 
     #[test]
@@ -791,9 +981,16 @@ mod tests {
 
     #[test]
     fn proxy_configuration_is_validated() {
-        let mut config = NetworkConfig::default();
-        config.proxy_url = Some("not a proxy URL".to_owned());
+        let config = NetworkConfig {
+            proxy_url: Some("not a proxy URL".to_owned()),
+            ..NetworkConfig::default()
+        };
         assert!(Ane::new(config).is_err());
+    }
+
+    #[test]
+    fn default_client_accepts_platform_proxy_configuration() {
+        assert!(Ane::new(NetworkConfig::default()).is_ok());
     }
 
     #[test]
@@ -809,36 +1006,101 @@ mod tests {
         assert!(exported.contains_key("content-type"));
     }
 
+    #[test]
+    fn request_and_response_debug_output_omits_secrets_and_body() {
+        let request = NetworkRequest::post(
+            "https://example.com/private?token=url-secret",
+            b"body-secret".to_vec(),
+        )
+        .unwrap()
+        .header("authorization", "header-secret");
+        let request_debug = format!("{request:?}");
+        assert!(!request_debug.contains("url-secret"));
+        assert!(!request_debug.contains("body-secret"));
+        assert!(!request_debug.contains("header-secret"));
+
+        let response = NetworkResponse {
+            status: StatusCode::OK,
+            headers: HashMap::from([("set-cookie".into(), "response-secret".into())]),
+            bytes: b"response-body-secret".to_vec(),
+        };
+        let response_debug = format!("{response:?}");
+        assert!(!response_debug.contains("response-secret"));
+        assert!(!response_debug.contains("response-body-secret"));
+    }
+
+    #[test]
+    fn response_body_limit_is_enforced_for_streamed_chunks() {
+        let mut body = vec![0; MAX_RESPONSE_BYTES];
+        assert!(append_bounded_response_chunk(&mut body, b"x").is_err());
+        assert_eq!(body.len(), MAX_RESPONSE_BYTES);
+    }
+
     #[tokio::test]
-    async fn priority_queue_orders_highest_first_and_honors_limit() {
-        let mut config = NetworkConfig::default();
-        config.max_queued_requests = 2;
-        let ane = Ane::new(config).unwrap();
-
-        ane.enqueue(
-            NetworkRequest::get("https://example.com/low")
-                .unwrap()
-                .priority(RequestPriority::Low),
-        )
-        .await
-        .unwrap();
-        ane.enqueue(
-            NetworkRequest::get("https://example.com/high")
-                .unwrap()
-                .priority(RequestPriority::High),
-        )
-        .await
-        .unwrap();
-
-        assert!(ane
-            .enqueue(NetworkRequest::get("https://example.com/overflow").unwrap())
+    async fn request_scheduler_admits_high_priority_before_earlier_low_priority_waiter() {
+        let scheduler = Arc::new(RequestScheduler::new(1, 2));
+        let cancellation = CancellationToken::new();
+        let active = scheduler
+            .acquire(RequestPriority::Normal, &cancellation)
             .await
-            .is_err());
+            .unwrap();
+        let low_scheduler = scheduler.clone();
+        let low_cancellation = cancellation.clone();
+        let low = tokio::spawn(async move {
+            low_scheduler
+                .acquire(RequestPriority::Low, &low_cancellation)
+                .await
+                .unwrap()
+        });
+        while scheduler.waiters.lock().await.len() != 1 {
+            tokio::task::yield_now().await;
+        }
+        let high_scheduler = scheduler.clone();
+        let high_cancellation = cancellation.clone();
+        let high = tokio::spawn(async move {
+            high_scheduler
+                .acquire(RequestPriority::High, &high_cancellation)
+                .await
+                .unwrap()
+        });
+        while scheduler.waiters.lock().await.len() != 2 {
+            tokio::task::yield_now().await;
+        }
+        drop(active);
 
-        let high = ane.dequeue().await.unwrap();
-        assert_eq!(high.priority, RequestPriority::High);
-        let low = ane.dequeue().await.unwrap();
-        assert_eq!(low.priority, RequestPriority::Low);
+        let high_permit = high.await.unwrap();
+        assert_eq!(scheduler.active.load(Ordering::Acquire), 1);
+        assert!(!low.is_finished());
+        drop(high_permit);
+        let _low_permit = low.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_priority_waiter_is_removed_and_capacity_is_released() {
+        let scheduler = Arc::new(RequestScheduler::new(1, 1));
+        let cancellation = CancellationToken::new();
+        let active = scheduler
+            .acquire(RequestPriority::Normal, &CancellationToken::new())
+            .await
+            .unwrap();
+        let waiting_scheduler = scheduler.clone();
+        let waiting_cancellation = cancellation.clone();
+        let waiting = tokio::spawn(async move {
+            waiting_scheduler
+                .acquire(RequestPriority::High, &waiting_cancellation)
+                .await
+        });
+        while scheduler.waiters.lock().await.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        cancellation.cancel();
+        assert!(waiting.await.unwrap().is_err());
+        assert!(scheduler.waiters.lock().await.is_empty());
+        drop(active);
+        let _permit = scheduler
+            .acquire(RequestPriority::Low, &CancellationToken::new())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

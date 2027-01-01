@@ -138,6 +138,53 @@ impl FastFlagStore {
         &self.active_profile
     }
 
+    pub fn restore_active_profile(&mut self) -> FoundationResult<()> {
+        let path = self.root.join("active-profile.json");
+        let backup = path.with_extension("json.bak");
+        let primary = fs::read(&path);
+        let (name, restore_backup) = match primary {
+            Ok(bytes) => match parse_active_profile(&bytes) {
+                Ok(name) => (name, false),
+                Err(primary_error) => {
+                    let backup_bytes = fs::read(&backup).map_err(|_| primary_error)?;
+                    (parse_active_profile(&backup_bytes)?, true)
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => match fs::read(&backup) {
+                Ok(bytes) => (parse_active_profile(&bytes)?, true),
+                Err(backup_error) if backup_error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(())
+                }
+                Err(error) => {
+                    return Err(FoundationError::FastFlag(format!(
+                        "could not read active profile backup: {error}"
+                    )))
+                }
+            },
+            Err(error) => {
+                return Err(FoundationError::FastFlag(format!(
+                    "could not read active profile: {error}"
+                )))
+            }
+        };
+        if restore_backup {
+            fs::copy(&backup, &path).map_err(|error| {
+                FoundationError::FastFlag(format!(
+                    "could not restore active profile backup: {error}"
+                ))
+            })?;
+        }
+        let profile_path = self.profile_path(&name);
+        if !profile_path.exists() && !profile_path.with_extension("json.bak").exists() {
+            self.active_profile = "default".to_owned();
+            self.persist_active_profile()?;
+            return Ok(());
+        }
+        self.load_profile(&name)?;
+        self.active_profile = name;
+        Ok(())
+    }
+
     pub fn profiles(&self) -> FoundationResult<Vec<String>> {
         let directory = self.root.join("profiles");
         let entries = match fs::read_dir(directory) {
@@ -154,16 +201,33 @@ impl FastFlagStore {
             let entry = entry.map_err(|error| {
                 FoundationError::FastFlag(format!("could not inspect Fast Flag profile: {error}"))
             })?;
-            if entry.path().extension().and_then(|value| value.to_str()) != Some("json") {
+            let path = entry.path();
+            if path.extension().and_then(|value| value.to_str()) != Some("json") {
                 continue;
             }
-            let data = fs::read(entry.path()).map_err(|error| {
+            if !fs::symlink_metadata(&path)
+                .map_err(|error| {
+                    FoundationError::FastFlag(format!(
+                        "could not inspect Fast Flag profile: {error}"
+                    ))
+                })?
+                .file_type()
+                .is_file()
+            {
+                continue;
+            }
+            let data = fs::read(&path).map_err(|error| {
                 FoundationError::FastFlag(format!("could not read Fast Flag profile: {error}"))
             })?;
             let profile: FastFlagProfile = serde_json::from_slice(&data).map_err(|error| {
                 FoundationError::FastFlag(format!("could not parse Fast Flag profile: {error}"))
             })?;
-            profiles.push(profile.name);
+            let file_name = path
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| FoundationError::FastFlag("profile file name is invalid".into()))?;
+            validate_profile_identity(&profile, file_name)?;
+            profiles.push(file_name.to_owned());
         }
         profiles.sort();
         Ok(profiles)
@@ -185,7 +249,12 @@ impl FastFlagStore {
 
     pub fn select_profile(&mut self, name: &str) -> FoundationResult<()> {
         let _ = self.load_profile(name)?;
+        let previous = self.active_profile.clone();
         self.active_profile = name.to_owned();
+        if let Err(error) = self.persist_active_profile() {
+            self.active_profile = previous;
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -319,6 +388,11 @@ impl FastFlagStore {
 
     pub fn remove_profile(&mut self, name: &str) -> FoundationResult<()> {
         validate_profile_name(name)?;
+        if name == "default" {
+            return Err(FoundationError::FastFlag(
+                "the default profile cannot be removed".into(),
+            ));
+        }
         let path = self.profile_path(name);
         if !path.exists() {
             return Err(FoundationError::FastFlag("profile was not found".into()));
@@ -334,8 +408,16 @@ impl FastFlagStore {
         })?;
         if self.active_profile == name {
             self.active_profile = "default".to_owned();
+            self.persist_active_profile()?;
         }
         Ok(())
+    }
+
+    fn persist_active_profile(&self) -> FoundationResult<()> {
+        let data = serde_json::to_vec(&self.active_profile).map_err(|error| {
+            FoundationError::FastFlag(format!("could not encode active profile: {error}"))
+        })?;
+        atomic_write_with_backup(&self.root.join("active-profile.json"), &data)
     }
 
     fn profile_path(&self, name: &str) -> PathBuf {
@@ -346,8 +428,11 @@ impl FastFlagStore {
         validate_profile_name(name)?;
         let path = self.profile_path(name);
         match fs::read(&path) {
-            Ok(data) => match serde_json::from_slice(&data) {
-                Ok(profile) => Ok(profile),
+            Ok(data) => match serde_json::from_slice::<FastFlagProfile>(&data) {
+                Ok(profile) => {
+                    validate_profile_identity(&profile, name)?;
+                    Ok(profile)
+                }
                 Err(primary_error) => {
                     let backup = path.with_extension("json.bak");
                     let backup_data = fs::read(&backup).map_err(|_| {
@@ -361,6 +446,7 @@ impl FastFlagStore {
                             "could not recover profile backup: {error}"
                         ))
                     })?;
+                    validate_profile_identity(&profile, name)?;
                     fs::copy(backup, &path).map_err(|error| {
                         FoundationError::FastFlag(format!(
                             "could not restore profile backup: {error}"
@@ -378,6 +464,7 @@ impl FastFlagStore {
                                 "could not recover profile backup: {parse_error}"
                             ))
                         })?;
+                        validate_profile_identity(&profile, name)?;
                         fs::copy(backup, &path).map_err(|error| {
                             FoundationError::FastFlag(format!(
                                 "could not restore profile backup: {error}"
@@ -404,6 +491,7 @@ impl FastFlagStore {
     }
 
     fn save_profile(&self, profile: &FastFlagProfile) -> FoundationResult<()> {
+        validate_profile_name(&profile.name)?;
         atomic_write_with_backup(
             &self.profile_path(&profile.name),
             &serde_json::to_vec_pretty(profile).map_err(|error| {
@@ -411,6 +499,27 @@ impl FastFlagStore {
             })?,
         )
     }
+}
+
+fn parse_active_profile(bytes: &[u8]) -> FoundationResult<String> {
+    let name: String = serde_json::from_slice(bytes).map_err(|error| {
+        FoundationError::FastFlag(format!("active profile record is invalid: {error}"))
+    })?;
+    validate_profile_name(&name)?;
+    Ok(name)
+}
+
+fn validate_profile_identity(
+    profile: &FastFlagProfile,
+    requested_name: &str,
+) -> FoundationResult<()> {
+    validate_profile_name(&profile.name)?;
+    if profile.name != requested_name {
+        return Err(FoundationError::FastFlag(
+            "Fast Flag profile name does not match its file".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_profile_name(name: &str) -> FoundationResult<()> {
@@ -559,7 +668,58 @@ mod tests {
         store.create_profile("quiet").unwrap();
         store.select_profile("default").unwrap();
         store.reset_profile().unwrap();
-        assert!(store.search("").unwrap().is_empty());
+        assert!(store
+            .search("")
+            .unwrap()
+            .iter()
+            .all(|(_, value, _)| value.is_none()));
+    }
+
+    #[test]
+    fn selected_profile_survives_restart_and_active_removal_falls_back_to_default() {
+        let root = std::env::temp_dir().join(format!(
+            "arcticstrap-flags-active-profile-{}",
+            std::process::id()
+        ));
+        let catalog = FastFlagCatalog::from_names(["FFlagOne".to_owned()]);
+        let mut first = FastFlagStore::new(&root, catalog.clone());
+        first.create_profile("default").unwrap();
+        first.create_profile("quiet").unwrap();
+        first.select_profile("quiet").unwrap();
+        first.select_profile("default").unwrap();
+        fs::write(root.join("active-profile.json"), b"{").unwrap();
+
+        let mut reopened = FastFlagStore::new(&root, catalog.clone());
+        reopened.restore_active_profile().unwrap();
+        assert_eq!(reopened.active_profile(), "quiet");
+        reopened.remove_profile("quiet").unwrap();
+        assert_eq!(reopened.active_profile(), "default");
+        assert!(reopened.remove_profile("default").is_err());
+
+        let mut reopened_again = FastFlagStore::new(&root, catalog);
+        reopened_again.restore_active_profile().unwrap();
+        assert_eq!(reopened_again.active_profile(), "default");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn malformed_profile_name_cannot_escape_profile_directory() {
+        let root =
+            std::env::temp_dir().join(format!("arcticstrap-flags-path-{}", std::process::id()));
+        let store = FastFlagStore::new(&root, FastFlagCatalog::from_names(["FFlagOne".to_owned()]));
+        let profile_dir = root.join("profiles");
+        fs::create_dir_all(&profile_dir).unwrap();
+        fs::write(
+            profile_dir.join("default.json"),
+            br#"{"name":"../escaped","flags":{}}"#,
+        )
+        .unwrap();
+
+        assert!(store
+            .set_flag("FFlagOne", Value::Bool(true), false)
+            .is_err());
+        assert!(!root.join("escaped.json").exists());
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

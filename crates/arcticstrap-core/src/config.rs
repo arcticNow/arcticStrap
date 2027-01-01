@@ -18,6 +18,9 @@ pub struct ApplicationConfig {
     pub schema_version: u32,
     pub telemetry_enabled: bool,
     pub portable_mode: bool,
+    pub roblox_oauth_client_id: String,
+    pub roblox_oauth_redirect_uri: String,
+    pub discord_application_id: String,
     pub locale: LocalePreference,
     pub accessibility: AccessibilityPreferences,
     pub quality: QualityPreferences,
@@ -30,6 +33,21 @@ impl ApplicationConfig {
                 "unsupported configuration schema {}",
                 self.schema_version
             )));
+        }
+        if self.roblox_oauth_client_id.len() > 256
+            || self.roblox_oauth_client_id.chars().any(char::is_control)
+            || self.roblox_oauth_redirect_uri.len() > 2048
+            || self.roblox_oauth_redirect_uri.chars().any(char::is_control)
+            || (!self.discord_application_id.is_empty()
+                && (self.discord_application_id.len() > 20
+                    || !self
+                        .discord_application_id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit())))
+        {
+            return Err(FoundationError::Configuration(
+                "OAuth or Discord application settings are invalid".into(),
+            ));
         }
 
         self.locale.locale = self.locale.normalized();
@@ -44,6 +62,9 @@ impl Default for ApplicationConfig {
             schema_version: CONFIG_SCHEMA_VERSION,
             telemetry_enabled: false,
             portable_mode: false,
+            roblox_oauth_client_id: String::new(),
+            roblox_oauth_redirect_uri: "http://127.0.0.1:43829/callback".into(),
+            discord_application_id: String::new(),
             locale: LocalePreference::default(),
             accessibility: AccessibilityPreferences::default(),
             quality: QualityPreferences::default(),
@@ -66,10 +87,72 @@ impl ConfigStore {
     }
 
     pub fn default_path() -> FoundationResult<Self> {
+        let standard = Self::standard_path()?;
+        let portable = Self::portable_path()?;
+        Self::resolve_storage_mode(standard, portable)
+    }
+
+    pub fn standard_path() -> FoundationResult<Self> {
         let base = dirs::config_dir().ok_or_else(|| {
             FoundationError::Configuration("could not determine OS configuration directory".into())
         })?;
         Ok(Self::new(base.join("arcticStrap").join("config.json")))
+    }
+
+    pub fn portable_path() -> FoundationResult<Self> {
+        let executable_directory = std::env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(Path::to_path_buf))
+            .ok_or_else(|| {
+                FoundationError::Configuration("could not determine executable directory".into())
+            })?;
+        let application_directory = if executable_directory
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "versions")
+        {
+            executable_directory
+                .parent()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf)
+                .unwrap_or(executable_directory.clone())
+        } else {
+            executable_directory
+        };
+        Ok(Self::new(
+            application_directory
+                .join("arcticStrap-data")
+                .join("config.json"),
+        ))
+    }
+
+    fn resolve_storage_mode(standard: Self, portable: Self) -> FoundationResult<Self> {
+        let standard_config = standard.load()?;
+        let portable_config = portable
+            .path
+            .exists()
+            .then(|| portable.load())
+            .transpose()?;
+        if portable_config
+            .as_ref()
+            .is_some_and(|config| config.portable_mode)
+        {
+            merge_storage_tree(&standard.path, &portable.path)?;
+            return Ok(portable);
+        }
+        if standard_config.portable_mode {
+            merge_storage_tree(&standard.path, &portable.path)?;
+            portable.save(&standard_config)?;
+            return Ok(portable);
+        }
+        if let Some(config) = portable_config.filter(|config| !config.portable_mode) {
+            if !standard.path.exists() {
+                standard.save(&config)?;
+            }
+            merge_storage_tree(&portable.path, &standard.path)?;
+            return Ok(standard);
+        }
+        Ok(standard)
     }
 
     pub fn path(&self) -> &Path {
@@ -211,6 +294,86 @@ impl ConfigStore {
 
         Ok(())
     }
+}
+
+fn merge_storage_tree(source_config: &Path, destination_config: &Path) -> FoundationResult<()> {
+    let Some(source) = source_config.parent() else {
+        return Ok(());
+    };
+    let Some(destination) = destination_config.parent() else {
+        return Ok(());
+    };
+    if source == destination {
+        return Ok(());
+    }
+    merge_directory(source, destination)
+}
+
+fn merge_directory(source: &Path, destination: &Path) -> FoundationResult<()> {
+    validate_directory_path(source, true)?;
+    validate_directory_path(destination, false)?;
+    let entries = match fs::read_dir(source) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(FoundationError::Configuration(error.to_string())),
+    };
+    if destination.exists() {
+        let metadata = fs::symlink_metadata(destination)
+            .map_err(|error| FoundationError::Configuration(error.to_string()))?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Err(FoundationError::Configuration(
+                "storage migration destination is not a regular directory".into(),
+            ));
+        }
+    } else {
+        fs::create_dir_all(destination)
+            .map_err(|error| FoundationError::Configuration(error.to_string()))?;
+    }
+
+    for entry in entries {
+        let entry = entry.map_err(|error| FoundationError::Configuration(error.to_string()))?;
+        let source_path = entry.path();
+        let metadata = fs::symlink_metadata(&source_path)
+            .map_err(|error| FoundationError::Configuration(error.to_string()))?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        let destination_path = destination.join(entry.file_name());
+        if metadata.is_dir() {
+            merge_directory(&source_path, &destination_path)?;
+        } else if metadata.is_file() && !destination_path.exists() {
+            fs::copy(source_path, destination_path)
+                .map_err(|error| FoundationError::Configuration(error.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_directory_path(path: &Path, must_exist: bool) -> FoundationResult<()> {
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component.as_os_str());
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(FoundationError::Configuration(
+                    "storage migration refuses symlinked directories".into(),
+                ));
+            }
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(FoundationError::Configuration(
+                    "storage migration path contains a non-directory".into(),
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !must_exist => break,
+            Err(error) => {
+                return Err(FoundationError::Configuration(format!(
+                    "could not inspect storage migration path: {error}"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -356,6 +519,132 @@ mod tests {
 
         assert_eq!(store.load().unwrap(), valid);
         assert!(directory.join("config.json").exists());
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn enabling_portable_mode_migrates_config_without_deleting_original() {
+        let directory = std::env::temp_dir().join(format!(
+            "arcticstrap-portable-enable-{}",
+            std::process::id()
+        ));
+        let standard_path = directory.join("standard").join("config.json");
+        let portable_path = directory.join("portable").join("config.json");
+        let standard = ConfigStore::new(&standard_path);
+        let portable = ConfigStore::new(&portable_path);
+        let config = ApplicationConfig {
+            portable_mode: true,
+            telemetry_enabled: true,
+            ..ApplicationConfig::default()
+        };
+        standard.save(&config).unwrap();
+        let account_data = standard_path.parent().unwrap().join("accounts.json");
+        fs::write(&account_data, b"account metadata").unwrap();
+        let portable_root = portable_path.parent().unwrap();
+        fs::create_dir_all(portable_root).unwrap();
+        fs::write(
+            portable_root.join("accounts.json"),
+            b"existing portable data",
+        )
+        .unwrap();
+
+        let selected = ConfigStore::resolve_storage_mode(standard, portable).unwrap();
+
+        assert_eq!(selected.path(), portable_path);
+        assert_eq!(selected.load().unwrap(), config);
+        assert_eq!(
+            fs::read(portable_root.join("accounts.json")).unwrap(),
+            b"existing portable data"
+        );
+        assert_eq!(fs::read(account_data).unwrap(), b"account metadata");
+        assert!(standard_path.exists());
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn disabling_portable_mode_migrates_config_back_without_deleting_copy() {
+        let directory = std::env::temp_dir().join(format!(
+            "arcticstrap-portable-disable-{}",
+            std::process::id()
+        ));
+        let standard_path = directory.join("standard").join("config.json");
+        let portable_path = directory.join("portable").join("config.json");
+        let standard = ConfigStore::new(&standard_path);
+        let portable = ConfigStore::new(&portable_path);
+        let config = ApplicationConfig {
+            portable_mode: false,
+            telemetry_enabled: true,
+            ..ApplicationConfig::default()
+        };
+        portable.save(&config).unwrap();
+        let portable_asset = portable_path
+            .parent()
+            .unwrap()
+            .join("customization")
+            .join("asset.png");
+        fs::create_dir_all(portable_asset.parent().unwrap()).unwrap();
+        fs::write(&portable_asset, b"asset data").unwrap();
+
+        let selected = ConfigStore::resolve_storage_mode(standard, portable).unwrap();
+
+        assert_eq!(selected.path(), standard_path);
+        assert_eq!(selected.load().unwrap(), config);
+        assert!(portable_path.exists());
+        assert_eq!(
+            fs::read(
+                standard_path
+                    .parent()
+                    .unwrap()
+                    .join("customization/asset.png")
+            )
+            .unwrap(),
+            b"asset data"
+        );
+        assert_eq!(fs::read(portable_asset).unwrap(), b"asset data");
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn storage_migration_does_not_follow_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let directory = std::env::temp_dir().join(format!(
+            "arcticstrap-portable-symlink-{}",
+            std::process::id()
+        ));
+        let source = directory.join("source");
+        let destination = directory.join("destination");
+        let outside = directory.join("outside");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret"), b"secret").unwrap();
+        symlink(&outside, source.join("linked")).unwrap();
+
+        merge_directory(&source, &destination).unwrap();
+
+        assert!(!destination.join("linked").exists());
+        assert_eq!(fs::read(outside.join("secret")).unwrap(), b"secret");
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn storage_migration_rejects_symlinked_root() {
+        use std::os::unix::fs::symlink;
+
+        let directory = std::env::temp_dir().join(format!(
+            "arcticstrap-portable-root-symlink-{}",
+            std::process::id()
+        ));
+        let actual = directory.join("actual");
+        let linked = directory.join("linked");
+        let destination = directory.join("destination");
+        fs::create_dir_all(&actual).unwrap();
+        symlink(&actual, &linked).unwrap();
+
+        assert!(merge_directory(&linked, &destination).is_err());
+        assert!(!destination.exists());
         let _ = fs::remove_dir_all(directory);
     }
 }

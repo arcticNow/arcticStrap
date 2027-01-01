@@ -1,0 +1,86 @@
+name: Windows package preparation
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.89.0
+        uses: dtolnay/rust-toolchain@1.89.0
+
+      - name: Build release executable
+        run: cargo build --release --locked --package arcticstrap --bin arcticstrap
+
+      - name: Prepare portable package and checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $package = $metadata.packages | Where-Object { $_.name -eq 'arcticstrap' } | Select-Object -First 1
+          if ($null -eq $package) { throw 'Could not read arcticstrap package metadata.' }
+          $version = $package.version
+          if ($env:GITHUB_REF -like 'refs/tags/*' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME does not match Cargo package version v$version."
+          }
+
+          $outputDirectory = Join-Path $env:GITHUB_WORKSPACE 'package-output'
+          $stageDirectory = Join-Path $env:RUNNER_TEMP "arcticStrap-$version-windows-x64"
+          New-Item -ItemType Directory -Path $stageDirectory -Force | Out-Null
+          New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
+
+          $binary = Join-Path $env:GITHUB_WORKSPACE 'target\release\arcticstrap.exe'
+          if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw 'Release executable is missing.' }
+          Copy-Item -LiteralPath $binary -Destination (Join-Path $stageDirectory 'arcticstrap.exe')
+          Copy-Item -LiteralPath 'packaging\windows\Install.ps1' -Destination $stageDirectory
+          Copy-Item -LiteralPath 'packaging\windows\Uninstall.ps1' -Destination $stageDirectory
+          Copy-Item -LiteralPath 'README.md' -Destination $stageDirectory
+          Copy-Item -LiteralPath 'LICENSE' -Destination $stageDirectory
+
+          $binaryHash = (Get-FileHash -LiteralPath (Join-Path $stageDirectory 'arcticstrap.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
+          $manifest = [ordered]@{
+            schemaVersion = 1
+            application = 'arcticStrap'
+            version = $version
+            platform = 'windows'
+            architecture = 'x86_64'
+            executable = 'arcticstrap.exe'
+            executableSha256 = $binaryHash
+          }
+          $manifest | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $stageDirectory 'package.json') -Encoding utf8
+
+          $archiveName = "arcticStrap-$version-windows-x64.zip"
+          $archive = Join-Path $outputDirectory $archiveName
+          Compress-Archive -Path (Join-Path $stageDirectory '*') -DestinationPath $archive -CompressionLevel Optimal
+
+          $verifyDirectory = Join-Path $env:RUNNER_TEMP "arcticStrap-verify-$version"
+          Expand-Archive -LiteralPath $archive -DestinationPath $verifyDirectory
+          $verifiedManifest = Get-Content -LiteralPath (Join-Path $verifyDirectory 'package.json') -Raw | ConvertFrom-Json
+          $verifiedBinaryHash = (Get-FileHash -LiteralPath (Join-Path $verifyDirectory 'arcticstrap.exe') -Algorithm SHA256).Hash
+          if ($verifiedManifest.version -ne $version -or $verifiedBinaryHash -ine $verifiedManifest.executableSha256) {
+            throw 'Packaged executable integrity verification failed.'
+          }
+          $archiveHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$archiveHash  $archiveName" | Set-Content -LiteralPath "$archive.sha256" -Encoding ascii
+
+      - name: Upload unsigned release candidate artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: arcticStrap-windows-x64
+          path: |
+            package-output/*.zip
+            package-output/*.sha256
+          if-no-files-found: error
+          retention-days: 14

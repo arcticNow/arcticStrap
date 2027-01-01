@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 dirs.workspace = true
+discord-rich-presence.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -17,3 +18,4 @@ tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+wasmtime.workspace = true

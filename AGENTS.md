@@ -787,6 +787,8 @@ This is a major engineering priority.
 
 ### 3.5 — Networking Reliability
 
+Implementation status: ANE uses a bounded, cancellation-safe priority scheduler for both HTTP requests and downloads. Higher-priority waiters are admitted first with FIFO ordering among equal priorities; scheduler admission and cancellation have regression tests. Cache, retry, proxy, and download verification behavior remains subject to platform integration testing.
+
 - Improve cancellation.
 - Improve concurrent operations.
 - Implement appropriate retry and backoff policies.
@@ -849,7 +851,7 @@ Implement legitimate multiple-account management.
 
 ### 6.0 — Account Profiles
 
-Implementation status: Roblox OAuth PKCE authorization, user profile lookup, profile persistence, and Windows Credential Manager token storage are implemented. OAuth registration and live consent/token exchange require Windows integration testing.
+Implementation status: Roblox OAuth PKCE authorization, user profile lookup, profile persistence, and Windows Credential Manager token storage are implemented. The Accounts UI accepts a registered public client ID and loopback redirect, opens the system browser, validates a bounded loopback callback and state, supports cancellation, and stores tokens through the secure backend. OAuth registration, live consent/token exchange, and Credential Manager require Windows integration testing.
 
 - Establish account profile structures.
 - Implement supported account addition.
@@ -885,7 +887,7 @@ Implementation status: The current official Player allowlist can be fetched thro
 
 ### 7.5 — Fast Flag Reliability
 
-Implementation status: Import/export, profile reset and removal, backups, invalid-entry detection, conflict-group reporting, and recovery are implemented. Actual Player acceptance of local values remains subject to Windows integration testing; no Player configuration application workflow is implemented.
+Implementation status: Import/export, profile reset and removal, backups, invalid-entry detection, conflict-group reporting, recovery, and recoverable active-profile selection are implemented. The minimal UI lists saved values and supports loading/editing/removal and non-default profile removal. Actual Player acceptance of local values remains subject to Windows integration testing; no Player configuration application workflow is implemented.
 
 - Implement import and export.
 - Improve compatibility checks.
@@ -910,7 +912,7 @@ Implementation status: Appearance profiles support dark/light/system modes, vali
 
 ### 8.5 — Customization Reliability
 
-Implementation status: Profile writes use backups and recoverable reads; managed assets reject symlinks, unsupported types, oversized files, and integrity mismatches. Referenced assets cannot be removed. SVG is intentionally unsupported because a safe sanitizer is not present. Filesystem/runtime behavior still requires Windows testing.
+Implementation status: Profile writes use backups and recoverable reads; managed assets reject symlinks, unsupported types, oversized files, and integrity mismatches. Referenced assets cannot be removed. SVG is intentionally unsupported because a safe sanitizer is not present. Portable mode selects a stable executable-local data root, copies missing files on mode transitions without overwriting destination conflicts, preserves the source tree, and skips symlinks. The setting is exposed in Settings and requires restart for services to reopen against the migrated data root. Conflicting files remain in their source location and require user review. Filesystem/runtime behavior still requires Windows testing.
 
 - Implement backup and restore.
 - Improve import and export.
@@ -924,7 +926,7 @@ Establish extensibility without compromising security.
 
 ### 9.0 — Plugin and API Foundation
 
-Implementation status: Plugin metadata registration, API version checks, declared/granted permissions, host-owned API route registration, and enable/disable lifecycle interfaces are implemented. Third-party plugin binaries are not loaded or executed.
+Implementation status: Plugin metadata validation, API version checks, declared/granted permissions, host-owned API routes, and lifecycle controls are implemented. Persistent package installation/discovery accepts bounded `plugin.json` plus WebAssembly modules and stores explicit grants. Wasmtime runs guest `plugin_start`/`plugin_stop` exports without WASI; unknown imports fail closed, and only a bounded diagnostics log import is available when requested and granted. Windows runtime and package behavior still need validation.
 
 - Define plugin architecture.
 - Establish API boundaries.
@@ -935,7 +937,7 @@ Implementation status: Plugin metadata registration, API version checks, declare
 
 ### 9.5 — Plugin Reliability and Security
 
-Implementation status: API calls require an enabled plugin and explicit permission; lifecycle/API panics and errors are contained and mark the plugin failed. This is not process or Wasm sandboxing; execution is limited to host-registered callbacks until a reviewed sandbox is selected.
+Implementation status: API calls require enabled state and explicit permission; callbacks and Wasm traps are contained, API handlers are drained before shutdown, and active package removal is rejected. The Wasmtime compartment has instruction fuel, stack, memory, table, and instance limits and exposes no file/network/process host capability; only diagnostics logging is currently supported. This is an in-process WebAssembly sandbox, not OS process isolation. Review of the pinned runtime, Windows validation, and future host API capabilities remain necessary.
 
 - Improve plugin lifecycle handling.
 - Establish compatibility checks.
@@ -950,7 +952,7 @@ Implement optional integrations.
 
 ### 10.0 — Integration Foundation
 
-Implementation status: Optional integration lifecycle and exact-host HTTPS API interfaces are implemented. Discord Rich Presence is not implemented because no verified dependency integration has been added.
+Implementation status: Optional integration lifecycle and exact-host HTTPS API interfaces are implemented. Discord IPC Rich Presence uses the maintained discord-rich-presence crate, requires a user-provided application ID, remains disconnected by default, reports unavailable state when Discord is absent, supports explicit reconnect/disconnect, sends only generic arcticStrap activity, and clears/closes IPC on shutdown. Windows/Discord runtime behavior still requires integration testing.
 
 - Establish integration interfaces.
 - Implement supported Discord Rich Presence functionality.
@@ -959,7 +961,7 @@ Implementation status: Optional integration lifecycle and exact-host HTTPS API i
 
 ### 10.5 — Integration Reliability
 
-Implementation status: Duplicate IDs are rejected, integration errors become unavailable/failed statuses, and external requests require explicit HTTPS host allowlists and ANE cancellation. Discord IPC and Windows runtime behavior remain unimplemented/unverified.
+Implementation status: Duplicate IDs are rejected, integration errors become unavailable/failed statuses, and external requests require explicit HTTPS host allowlists and ANE cancellation. Discord lifecycle and failure behavior are implemented; Windows/Discord runtime testing remains unverified.
 
 - Improve connection handling.
 - Handle unavailable external services.
@@ -998,7 +1000,7 @@ Establish transparent diagnostics and privacy functionality.
 
 ### 12.0 — Diagnostics
 
-Implementation status: In-memory bounded diagnostic events and explicit JSON export are implemented, with basic sensitive-marker redaction. File-backed logs, crash reporting, and complete secret redaction are not implemented.
+Implementation status: Bounded diagnostic events are persisted, UI status changes are recorded with generic non-sensitive messages, recent event codes are shown in the Diagnostics page, and explicit JSON export uses privacy preferences and basic sensitive-marker redaction. File-backed structured logs, crash reporting, and complete secret redaction are not implemented.
 
 - Establish structured logging.
 - Implement useful diagnostic information.
@@ -1080,6 +1082,8 @@ This stage contains additional checkpoints because the UI is a substantial part 
 
 ### 15.0 — Application Shell
 
+Implementation status: The Iced application window, sidebar navigation, account area, page routing, visible status feedback, and essential empty/error states are implemented. The account area routes to profiles but is not a complete account switcher; the Player session is not changed.
+
 - Implement the main application window.
 - Implement the sidebar.
 - Implement navigation.
@@ -1089,6 +1093,8 @@ This stage contains additional checkpoints because the UI is a substantial part 
 
 ### 15.5 — Core Feature Interfaces
 
+Implementation status: The UI supports installation discovery and launch, OAuth account addition using a registered client, saved account listing/selection/removal, Fast Flag catalog refresh/profile selection/create/edit/remove, appearance theme selection and asset import, and diagnostics export/privacy preference controls. UI action outcomes are recorded as generic, non-sensitive diagnostic events. Install/update/repair operations, Fast Flag application to Player configuration, and other unsupported workflows are not exposed.
+
 - Implement installation management views.
 - Implement account management views.
 - Implement Fast Flag views.
@@ -1097,6 +1103,8 @@ This stage contains additional checkpoints because the UI is a substantial part 
 - Connect interfaces to existing backend functionality.
 
 ### 15.6 — Advanced Feature Interfaces
+
+Implementation status: Plugin page supports sandboxed package discovery/installation, explicit diagnostics capability consent, enable/disable/removal controls, and status. The integration page configures and controls optional Discord IPC presence. Update page explains that updates are unavailable without trusted signed metadata. Signed update workflows and richer diagnostics controls remain incomplete.
 
 - Implement plugin management views.
 - Implement integration settings.
@@ -1126,6 +1134,8 @@ This stage contains additional checkpoints because the UI is a substantial part 
 
 ### 15.9 — UI Integration Review
 
+Implementation status: Core page routes are covered by tests and the application crate builds on the local Linux validation host. Backend integration is partial as described in 15.5 and 15.6; Windows interaction, accessibility, resizing, and runtime review remain outstanding.
+
 - Review all implemented pages.
 - Verify backend integration.
 - Review navigation consistency.
@@ -1148,6 +1158,8 @@ Prepare the complete application for final review.
 - Identify cross-component issues.
 
 ### 16.5 — Compatibility and Reliability
+
+Implementation status: Linux-hosted source checks and tests have passed, but Linux is not a supported runtime target. Windows-target compilation is blocked in the current environment because its standard library target is unavailable; Windows 10/11 runtime and Roblox integration testing have not been performed.
 
 - Review Windows 10 compatibility.
 - Review Windows 11 compatibility.

@@ -346,15 +346,11 @@ impl RobloxManager {
     pub fn preferred_installation(
         installations: &[RobloxInstallation],
     ) -> Option<RobloxInstallation> {
-        installations
+        let mut installed = installations
             .iter()
-            .filter(|installation| installation.state == InstallationState::Installed)
-            .max_by(|left, right| {
-                left.version
-                    .cmp(&right.version)
-                    .then_with(|| left.root.cmp(&right.root))
-            })
-            .cloned()
+            .filter(|installation| installation.state == InstallationState::Installed);
+        let preferred = installed.next()?.clone();
+        installed.next().is_none().then_some(preferred)
     }
 
     pub fn verify_installation(installation: &RobloxInstallation) -> FoundationResult<()> {
@@ -446,10 +442,11 @@ impl RobloxManager {
             .executable
             .as_ref()
             .ok_or_else(|| FoundationError::Roblox("Roblox Player executable is missing".into()))?;
+        let executable = validated_player_executable(&installation.root, executable)?;
 
         #[cfg(target_os = "windows")]
         {
-            Command::new(executable)
+            Command::new(&executable)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -690,16 +687,21 @@ impl RobloxManager {
                 entry_path.clone()
             };
 
-            let data = match fs::read(&path).or_else(|primary_error| {
-                let backup = path.with_extension("json.bak");
-                fs::read(backup).map_err(|_| primary_error)
-            }) {
-                Ok(data) => data,
-                Err(_) => continue,
-            };
-            let mut operation: InstallationOperation = match serde_json::from_slice(&data) {
-                Ok(operation) => operation,
-                Err(_) => continue,
+            let backup = path.with_extension("json.bak");
+            let primary_operation = fs::read(&path)
+                .ok()
+                .and_then(|data| serde_json::from_slice::<InstallationOperation>(&data).ok());
+            let (mut operation, restore_backup) = match primary_operation {
+                Some(operation) => (operation, false),
+                None => {
+                    let backup_operation = fs::read(&backup).ok().and_then(|data| {
+                        serde_json::from_slice::<InstallationOperation>(&data).ok()
+                    });
+                    let Some(operation) = backup_operation else {
+                        continue;
+                    };
+                    (operation, true)
+                }
             };
             let expected_name = format!("operation-{}.json", operation.id);
             if path
@@ -709,25 +711,12 @@ impl RobloxManager {
                 continue;
             }
 
-            if is_backup {
-                fs::rename(&entry_path, &path).map_err(|error| {
+            if restore_backup {
+                fs::copy(&backup, &path).map_err(|error| {
                     FoundationError::Roblox(format!(
                         "could not restore operation state backup: {error}"
                     ))
                 })?;
-            } else if fs::read(&path)
-                .ok()
-                .and_then(|data| serde_json::from_slice::<InstallationOperation>(&data).ok())
-                .is_none()
-            {
-                let backup = path.with_extension("json.bak");
-                if backup.is_file() {
-                    fs::copy(backup, &path).map_err(|error| {
-                        FoundationError::Roblox(format!(
-                            "could not restore operation state backup: {error}"
-                        ))
-                    })?;
-                }
             }
 
             if matches!(
@@ -761,9 +750,9 @@ impl RobloxManager {
         #[cfg(not(target_os = "windows"))]
         {
             let _ = id;
-            return Err(FoundationError::Roblox(
+            Err(FoundationError::Roblox(
                 "Roblox installer launching is supported only on Windows".into(),
-            ));
+            ))
         }
 
         #[cfg(target_os = "windows")]
@@ -808,7 +797,7 @@ impl RobloxManager {
                 )));
             }
 
-            let source = operation.package_source.ok_or_else(|| {
+            let source = operation.package_source.as_ref().ok_or_else(|| {
                 FoundationError::Roblox(format!("operation {id} has no trusted package source"))
             })?;
             source.validate()?;
@@ -861,25 +850,19 @@ impl RobloxManager {
             self.update_operation_phase(id, OperationPhase::VerifyingInstallation, None)
                 .await?;
             let installed = Self::discover_in(&Self::default_install_root()?)?;
-            let installation = Self::preferred_installation(&installed).ok_or_else(|| {
-                FoundationError::Roblox(
-                    "installer exited successfully but no complete Player installation was found"
-                        .into(),
-                )
+            let source = operation.package_source.as_ref().ok_or_else(|| {
+                FoundationError::Roblox(format!("operation {id} has no package source to verify"))
             })?;
-            Self::verify_installation(&installation)?;
-            if let Some(source) = operation.package_source {
-                let expected = source.version.trim_start_matches("version-");
-                let actual = installation
-                    .version
-                    .as_deref()
-                    .unwrap_or_default()
-                    .trim_start_matches("version-");
-                if expected != actual {
-                    let error = FoundationError::Roblox(format!(
-                        "installed Player version did not match requested version {}",
+            let installation =
+                installation_for_version(&installed, &source.version).ok_or_else(|| {
+                    FoundationError::Roblox(format!(
+                        "installer exited successfully but Player version {} was not found",
                         source.version
-                    ));
+                    ))
+                })?;
+            Self::verify_installation(&installation)?;
+            if let Some(manifest) = source.installation_manifest.as_ref() {
+                if let Err(error) = Self::verify_installation_manifest(&installation, manifest) {
                     self.update_operation_phase(
                         id,
                         OperationPhase::Failed,
@@ -887,18 +870,6 @@ impl RobloxManager {
                     )
                     .await?;
                     return Err(error);
-                }
-                if let Some(manifest) = source.installation_manifest.as_ref() {
-                    if let Err(error) = Self::verify_installation_manifest(&installation, manifest)
-                    {
-                        self.update_operation_phase(
-                            id,
-                            OperationPhase::Failed,
-                            Some(error.to_string()),
-                        )
-                        .await?;
-                        return Err(error);
-                    }
                 }
             }
             self.update_operation_phase(id, OperationPhase::Completed, None)
@@ -934,7 +905,11 @@ impl RobloxManager {
         source: RobloxPackageSource,
         cancellation: CancellationToken,
     ) -> FoundationResult<u64> {
-        if Self::preferred_installation(&self.discover_default()?).is_none() {
+        if !self
+            .discover_default()?
+            .iter()
+            .any(|installation| installation.state == InstallationState::Installed)
+        {
             return Err(FoundationError::Roblox(
                 "no complete Roblox Player installation was found to update".into(),
             ));
@@ -1148,6 +1123,31 @@ fn verify_sha256(path: &Path, expected: &str) -> FoundationResult<()> {
     Ok(())
 }
 
+fn validated_player_executable(root: &Path, executable: &Path) -> FoundationResult<PathBuf> {
+    let canonical_root = fs::canonicalize(root).map_err(|_| {
+        FoundationError::Roblox("Roblox installation directory is unavailable".into())
+    })?;
+    let canonical_executable = fs::canonicalize(executable)
+        .map_err(|_| FoundationError::Roblox("Roblox Player executable is unavailable".into()))?;
+    let is_player_executable = canonical_executable
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("RobloxPlayerBeta.exe"));
+    let is_regular_file = canonical_executable
+        .metadata()
+        .map(|metadata| metadata.is_file() && metadata.len() > 0)
+        .unwrap_or(false);
+    if canonical_executable.parent() != Some(canonical_root.as_path())
+        || !is_player_executable
+        || !is_regular_file
+    {
+        return Err(FoundationError::Roblox(
+            "Player executable is outside the installation or has an invalid file name".into(),
+        ));
+    }
+    Ok(canonical_executable)
+}
+
 fn verify_windows_executable(path: &Path) -> FoundationResult<()> {
     use std::io::{Read, Seek, SeekFrom};
 
@@ -1182,6 +1182,24 @@ fn verify_windows_executable(path: &Path) -> FoundationResult<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn installation_for_version(
+    installations: &[RobloxInstallation],
+    version: &str,
+) -> Option<RobloxInstallation> {
+    let expected = version.trim_start_matches("version-");
+    installations
+        .iter()
+        .find(|installation| {
+            installation.state == InstallationState::Installed
+                && installation
+                    .version
+                    .as_deref()
+                    .is_some_and(|installed| installed.trim_start_matches("version-") == expected)
+        })
+        .cloned()
 }
 
 fn read_version_file(root: &Path) -> Option<String> {
@@ -1333,6 +1351,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn corrupt_operation_state_recovers_from_valid_backup() {
+        let state_dir = std::env::temp_dir().join(format!(
+            "arcticstrap-roblox-corrupt-state-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&state_dir);
+        fs::create_dir_all(&state_dir).unwrap();
+        let operation = InstallationOperation {
+            id: 8,
+            kind: OperationKind::Repair,
+            phase: OperationPhase::Downloading,
+            package_path: None,
+            package_source: None,
+            received_bytes: 0,
+            total_bytes: None,
+            error: None,
+        };
+        fs::write(state_dir.join("operation-8.json"), b"{").unwrap();
+        fs::write(
+            state_dir.join("operation-8.json.bak"),
+            serde_json::to_vec(&operation).unwrap(),
+        )
+        .unwrap();
+
+        let manager = RobloxManager::new(
+            Ane::new(crate::NetworkConfig::default()).unwrap(),
+            &state_dir,
+        );
+        let recovered = manager.recover_interrupted().await.unwrap();
+
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].id, 8);
+        assert_eq!(recovered[0].phase, OperationPhase::Interrupted);
+        let restored: InstallationOperation =
+            serde_json::from_slice(&fs::read(state_dir.join("operation-8.json")).unwrap()).unwrap();
+        assert_eq!(restored.phase, OperationPhase::Interrupted);
+        let _ = fs::remove_dir_all(state_dir);
+    }
+
+    #[tokio::test]
     async fn failed_operation_persistence_does_not_advance_memory_state() {
         let root = std::env::temp_dir().join(format!(
             "arcticstrap-operation-state-failure-{}",
@@ -1385,6 +1443,21 @@ mod tests {
     }
 
     #[test]
+    fn player_launch_rejects_executable_outside_roblox_installation() {
+        let root =
+            std::env::temp_dir().join(format!("arcticstrap-launch-root-{}", std::process::id()));
+        let outside =
+            std::env::temp_dir().join(format!("arcticstrap-launch-outside-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("RobloxPlayerBeta.exe"), b"player").unwrap();
+        fs::write(outside.with_extension("exe"), b"other").unwrap();
+        assert!(validated_player_executable(&root, &outside.with_extension("exe")).is_err());
+        assert!(validated_player_executable(&root, &root.join("RobloxPlayerBeta.exe")).is_ok());
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_file(outside.with_extension("exe"));
+    }
+
+    #[test]
     fn installation_manifest_verifies_files_and_rejects_parent_paths() {
         use sha2::{Digest, Sha256};
 
@@ -1425,7 +1498,7 @@ mod tests {
     }
 
     #[test]
-    fn preferred_installation_selects_installed_version() {
+    fn preferred_installation_rejects_ambiguous_versions() {
         let incomplete = RobloxInstallation {
             root: std::env::temp_dir().join("incomplete"),
             executable: None,
@@ -1445,7 +1518,27 @@ mod tests {
             state: InstallationState::Installed,
         };
 
-        let preferred = RobloxManager::preferred_installation(&[incomplete, older, newer]).unwrap();
-        assert_eq!(preferred.version.as_deref(), Some("2"));
+        assert!(RobloxManager::preferred_installation(&[incomplete, older, newer]).is_none());
+    }
+
+    #[test]
+    fn installation_version_lookup_matches_opaque_ids_exactly() {
+        let old = RobloxInstallation {
+            root: std::env::temp_dir().join("version-old"),
+            executable: Some(std::env::temp_dir().join("old.exe")),
+            version: Some("version-9".into()),
+            state: InstallationState::Installed,
+        };
+        let requested = RobloxInstallation {
+            root: std::env::temp_dir().join("version-requested"),
+            executable: Some(std::env::temp_dir().join("requested.exe")),
+            version: Some("version-10".into()),
+            state: InstallationState::Installed,
+        };
+
+        assert_eq!(
+            installation_for_version(&[old, requested.clone()], "version-10"),
+            Some(requested)
+        );
     }
 }

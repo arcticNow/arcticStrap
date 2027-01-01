@@ -9,8 +9,9 @@ license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
 dirs = "6.0"
+discord-rich-presence = "1.2.0"
 futures-util = "0.3"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "system-proxy"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
@@ -19,3 +20,5 @@ tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi
 tokio-util = { version = "0.7", features = ["rt"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+webbrowser = { version = "1.2.9", features = ["hardened"] }
+wasmtime = { version = "=36.0.25", default-features = false, features = ["cranelift", "runtime", "std"] }

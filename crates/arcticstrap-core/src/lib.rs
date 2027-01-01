@@ -15,18 +15,20 @@ mod integrations;
 mod localization;
 mod logging;
 mod network;
+mod plugin_store;
 mod plugins;
 mod quality;
 mod roblox;
 mod runtime;
 mod ui;
+mod wasm_plugins;
 
 pub use accessibility::{
     AccessibilityPreferences, AccessibleDescription, FocusBehavior, SemanticRole,
 };
 pub use accounts::{
-    AccountCredentialState, AccountSelectionResult, AccountSessionTokens, AccountStore,
-    RobloxAccountProfile, RobloxOAuthAttempt, RobloxOAuthClient, RobloxOAuthUserInfo,
+    AccountCredentialState, AccountSessionTokens, AccountStore, RobloxAccountProfile,
+    RobloxOAuthAttempt, RobloxOAuthClient, RobloxOAuthUserInfo,
 };
 pub use config::{ApplicationConfig, ConfigStore, CONFIG_SCHEMA_VERSION};
 pub use customization::{AppearanceProfile, CustomizationStore, ManagedAsset, ThemeMode};
@@ -34,7 +36,8 @@ pub use diagnostics::{DiagnosticEvent, DiagnosticLevel, DiagnosticStore, Privacy
 pub use error::{FoundationError, FoundationResult};
 pub use fast_flags::{FastFlagCatalog, FastFlagStore, FlagStatus, FlagValueKind, FlagVerification};
 pub use integrations::{
-    ExternalApiClient, ExternalIntegration, IntegrationManager, IntegrationState, IntegrationStatus,
+    DiscordPresenceIntegration, ExternalApiClient, ExternalIntegration, IntegrationManager,
+    IntegrationState, IntegrationStatus,
 };
 pub use localization::{LocalePreference, Localization, MessageSeverity, UserMessage};
 pub use logging::init_logging;
@@ -42,6 +45,7 @@ pub use network::{
     Ane, DownloadOptions, DownloadProgress, NetworkConfig, NetworkDiagnostics, NetworkRequest,
     NetworkResponse, RequestPriority,
 };
+pub use plugin_store::{PluginLoadReport, PluginPackageStore};
 pub use plugins::{
     PluginApiHandler, PluginLifecycle, PluginManager, PluginManifest, PluginPermission,
     PluginRecord, PluginState,

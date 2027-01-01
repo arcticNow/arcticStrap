@@ -17,6 +17,7 @@ pub enum PluginPermission {
     ManageFastFlags,
     Network,
     Filesystem,
+    Diagnostics,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +67,7 @@ struct PluginStateData {
     plugins: HashMap<String, PluginRecord>,
     lifecycles: HashMap<String, Arc<dyn PluginLifecycle>>,
     routes: HashMap<String, ApiRoute>,
+    active_api_calls: HashMap<String, usize>,
 }
 
 /// Registers metadata and host-owned API callbacks. It deliberately does not
@@ -76,6 +78,22 @@ pub struct PluginManager {
 }
 
 impl PluginManager {
+    pub fn register_wasm(
+        &self,
+        manifest: PluginManifest,
+        granted_permissions: BTreeSet<PluginPermission>,
+        wasm: &[u8],
+        diagnostics: Option<crate::DiagnosticStore>,
+    ) -> FoundationResult<()> {
+        let lifecycle = crate::wasm_plugins::WasmPluginLifecycle::new(
+            &manifest,
+            &granted_permissions,
+            wasm,
+            diagnostics,
+        )?;
+        self.register(manifest, granted_permissions, Arc::new(lifecycle))
+    }
+
     pub fn register(
         &self,
         manifest: PluginManifest,
@@ -169,6 +187,11 @@ impl PluginManager {
                         "plugin lifecycle transition is already in progress".into(),
                     ));
                 }
+                if record.state == PluginState::Failed {
+                    return Err(FoundationError::Plugin(
+                        "failed plugin must be disabled before it can be enabled again".into(),
+                    ));
+                }
                 record.state = PluginState::Starting;
                 state.lifecycles.get(plugin_id).cloned().ok_or_else(|| {
                     FoundationError::Plugin("plugin lifecycle is unavailable".into())
@@ -211,12 +234,31 @@ impl PluginManager {
                     .state
                     .write()
                     .unwrap_or_else(|error| error.into_inner());
+                if state
+                    .active_api_calls
+                    .get(plugin_id)
+                    .copied()
+                    .unwrap_or_default()
+                    > 0
+                {
+                    return Err(FoundationError::Plugin(
+                        "plugin API calls are still active; retry shutdown".into(),
+                    ));
+                }
                 let record = state
                     .plugins
                     .get_mut(plugin_id)
                     .ok_or_else(|| FoundationError::Plugin("plugin is not registered".into()))?;
-                if record.state != PluginState::Enabled {
+                if matches!(
+                    record.state,
+                    PluginState::Registered | PluginState::Disabled
+                ) {
                     return Ok(());
+                }
+                if matches!(record.state, PluginState::Starting | PluginState::Stopping) {
+                    return Err(FoundationError::Plugin(
+                        "plugin lifecycle transition is already in progress".into(),
+                    ));
                 }
                 record.state = PluginState::Stopping;
                 state.lifecycles.get(plugin_id).cloned().ok_or_else(|| {
@@ -254,7 +296,10 @@ impl PluginManager {
 
     pub fn call_api(&self, route_name: &str, payload: &[u8]) -> FoundationResult<Vec<u8>> {
         let route = {
-            let state = self.state.read().unwrap_or_else(|error| error.into_inner());
+            let mut state = self
+                .state
+                .write()
+                .unwrap_or_else(|error| error.into_inner());
             let route = state
                 .routes
                 .get(route_name)
@@ -273,14 +318,40 @@ impl PluginManager {
                     "plugin is disabled or lacks the required permission".into(),
                 ));
             }
+            *state
+                .active_api_calls
+                .entry(route.plugin_id.clone())
+                .or_default() += 1;
             route
         };
-        match catch_unwind(AssertUnwindSafe(|| (route.handler)(payload))) {
-            Ok(result) => result,
-            Err(_) => {
-                self.mark_failed(&route.plugin_id, "API handler panicked");
-                Err(FoundationError::Plugin("plugin API failed safely".into()))
+        let result = catch_unwind(AssertUnwindSafe(|| (route.handler)(payload)));
+        let failure = match &result {
+            Ok(Ok(_)) => None,
+            Ok(Err(_)) => Some("API handler returned an error"),
+            Err(_) => Some("API handler panicked"),
+        };
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(active_calls) = state.active_api_calls.get_mut(&route.plugin_id) {
+            if *active_calls <= 1 {
+                state.active_api_calls.remove(&route.plugin_id);
+            } else {
+                *active_calls -= 1;
             }
+        }
+        if let Some(reason) = failure {
+            if let Some(record) = state.plugins.get_mut(&route.plugin_id) {
+                record.state = PluginState::Failed;
+                record.failure = Some(reason.into());
+            }
+        }
+        drop(state);
+        match result {
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(_)) => Err(FoundationError::Plugin("plugin API failed safely".into())),
+            Err(_) => Err(FoundationError::Plugin("plugin API failed safely".into())),
         }
     }
 
@@ -291,21 +362,42 @@ impl PluginManager {
         records
     }
 
-    fn mark_failed(&self, plugin_id: &str, reason: &str) {
-        if let Some(record) = self
+    pub fn unregister(&self, plugin_id: &str) -> FoundationResult<()> {
+        let mut state = self
             .state
             .write()
-            .unwrap_or_else(|error| error.into_inner())
-            .plugins
-            .get_mut(plugin_id)
+            .unwrap_or_else(|error| error.into_inner());
+        if state
+            .active_api_calls
+            .get(plugin_id)
+            .copied()
+            .unwrap_or_default()
+            > 0
         {
-            record.state = PluginState::Failed;
-            record.failure = Some(reason.into());
+            return Err(FoundationError::Plugin(
+                "plugin API calls are still active; retry removal".into(),
+            ));
         }
+        let record = state
+            .plugins
+            .get(plugin_id)
+            .ok_or_else(|| FoundationError::Plugin("plugin is not registered".into()))?;
+        if matches!(
+            record.state,
+            PluginState::Enabled | PluginState::Starting | PluginState::Stopping
+        ) {
+            return Err(FoundationError::Plugin(
+                "disable the plugin before removing it".into(),
+            ));
+        }
+        state.plugins.remove(plugin_id);
+        state.lifecycles.remove(plugin_id);
+        state.routes.retain(|_, route| route.plugin_id != plugin_id);
+        Ok(())
     }
 }
 
-fn validate_manifest(manifest: &PluginManifest) -> FoundationResult<()> {
+pub(crate) fn validate_manifest(manifest: &PluginManifest) -> FoundationResult<()> {
     validate_id(&manifest.id)?;
     if manifest.name.trim().is_empty()
         || manifest.name.len() > 128
@@ -320,7 +412,7 @@ fn validate_manifest(manifest: &PluginManifest) -> FoundationResult<()> {
     Ok(())
 }
 
-fn validate_id(value: &str) -> FoundationResult<()> {
+pub(crate) fn validate_id(value: &str) -> FoundationResult<()> {
     if value.is_empty()
         || value.len() > 64
         || !value
@@ -338,6 +430,8 @@ fn validate_id(value: &str) -> FoundationResult<()> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Barrier;
+    use std::thread;
 
     struct Lifecycle(AtomicUsize);
     impl PluginLifecycle for Lifecycle {
@@ -453,5 +547,72 @@ mod tests {
         manager.enable("sample-plugin").unwrap();
         assert!(manager.call_api("sample-plugin.panic", b"").is_err());
         assert_eq!(manager.records()[0].state, PluginState::Failed);
+    }
+
+    #[test]
+    fn failing_plugin_api_is_contained_and_marks_plugin_failed() {
+        let manager = PluginManager::default();
+        manager
+            .register(
+                manifest(),
+                [PluginPermission::ReadInstallation].into_iter().collect(),
+                Arc::new(Lifecycle(AtomicUsize::new(0))),
+            )
+            .unwrap();
+        manager
+            .register_api(
+                "sample-plugin",
+                "fail",
+                PluginPermission::ReadInstallation,
+                Arc::new(|_| Err(FoundationError::Plugin("sensitive plugin detail".into()))),
+            )
+            .unwrap();
+        manager.enable("sample-plugin").unwrap();
+
+        let error = manager.call_api("sample-plugin.fail", b"").unwrap_err();
+        assert!(!error.to_string().contains("sensitive plugin detail"));
+        assert_eq!(manager.records()[0].state, PluginState::Failed);
+        manager.disable("sample-plugin").unwrap();
+        assert_eq!(manager.records()[0].state, PluginState::Disabled);
+    }
+
+    #[test]
+    fn plugin_shutdown_waits_until_api_call_finishes() {
+        let manager = PluginManager::default();
+        let lifecycle = Arc::new(Lifecycle(AtomicUsize::new(0)));
+        manager
+            .register(
+                manifest(),
+                [PluginPermission::ReadInstallation].into_iter().collect(),
+                lifecycle.clone(),
+            )
+            .unwrap();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let handler_entered = entered.clone();
+        let handler_release = release.clone();
+        manager
+            .register_api(
+                "sample-plugin",
+                "inspect",
+                PluginPermission::ReadInstallation,
+                Arc::new(move |_| {
+                    handler_entered.wait();
+                    handler_release.wait();
+                    Ok(Vec::new())
+                }),
+            )
+            .unwrap();
+        manager.enable("sample-plugin").unwrap();
+
+        let call_manager = manager.clone();
+        let call = thread::spawn(move || call_manager.call_api("sample-plugin.inspect", b""));
+        entered.wait();
+        assert!(manager.disable("sample-plugin").is_err());
+        assert_eq!(lifecycle.0.load(Ordering::SeqCst), 1);
+        release.wait();
+        assert!(call.join().unwrap().is_ok());
+        manager.disable("sample-plugin").unwrap();
+        assert_eq!(lifecycle.0.load(Ordering::SeqCst), 0);
     }
 }

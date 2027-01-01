@@ -89,6 +89,21 @@ impl DiagnosticStore {
             .clone()
     }
 
+    pub fn event_count(&self) -> usize {
+        self.events
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .len()
+    }
+
+    pub fn recent_events(&self, limit: usize) -> Vec<DiagnosticEvent> {
+        let events = self
+            .events
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        events.iter().rev().take(limit).cloned().collect()
+    }
+
     pub fn set_preferences(&self, preferences: PrivacyPreferences) -> FoundationResult<()> {
         let path = self.root.join("privacy.json");
         write_json_atomic(&path, &preferences)?;
@@ -163,14 +178,29 @@ impl DiagnosticStore {
     }
 
     pub fn telemetry_payload(&self) -> FoundationResult<Option<Vec<u8>>> {
-        if !self.preferences().telemetry_opt_in {
+        let preferences = self.preferences();
+        if !preferences.telemetry_opt_in {
             return Ok(None);
         }
         let events = self
             .events
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        serde_json::to_vec(&*events).map(Some).map_err(|error| {
+        let safe_events: Vec<_> = if preferences.include_detailed_diagnostics {
+            events.clone()
+        } else {
+            events
+                .iter()
+                .map(|event| DiagnosticEvent {
+                    timestamp_unix: event.timestamp_unix,
+                    level: event.level,
+                    component: event.component.clone(),
+                    code: event.code.clone(),
+                    message: "Details excluded by privacy settings".into(),
+                })
+                .collect()
+        };
+        serde_json::to_vec(&safe_events).map(Some).map_err(|error| {
             FoundationError::Diagnostics(format!("could not encode diagnostic events: {error}"))
         })
     }
@@ -198,9 +228,20 @@ fn sanitize_message(value: &str) -> String {
         "authorization:",
         "bearer ",
         "cookie:",
+        "session=",
         "access_token",
+        "access-token",
+        "accesstoken",
         "refresh_token",
+        "refresh-token",
+        "refreshtoken",
         "password=",
+        "password:",
+        "client_secret",
+        "client-secret",
+        "api_key",
+        "api-key",
+        "roblosecurity",
         "token=",
     ];
     if sensitive_markers
@@ -285,6 +326,33 @@ mod tests {
     }
 
     #[test]
+    fn recent_event_summaries_are_bounded_and_newest_first() {
+        let root = std::env::temp_dir().join(format!(
+            "arcticstrap-diagnostics-recent-{}",
+            std::process::id()
+        ));
+        let store = DiagnosticStore::new(&root, PrivacyPreferences::default());
+        store
+            .record(DiagnosticLevel::Info, "app", "action_succeeded", "safe")
+            .unwrap();
+        store
+            .record(
+                DiagnosticLevel::Error,
+                "app",
+                "action_failed",
+                "private details",
+            )
+            .unwrap();
+
+        let recent = store.recent_events(1);
+        assert_eq!(store.event_count(), 2);
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].code, "action_failed");
+        assert_eq!(recent[0].message, "private details");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn sensitive_strings_are_redacted_and_telemetry_requires_opt_in() {
         let root = std::env::temp_dir().join(format!("arcticstrap-privacy-{}", std::process::id()));
         let store = DiagnosticStore::new(&root, PrivacyPreferences::default());
@@ -321,6 +389,33 @@ mod tests {
         let reopened = DiagnosticStore::open(&root).unwrap();
         assert!(reopened.preferences().telemetry_opt_in);
         assert_eq!(reopened.events.lock().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn telemetry_respects_detailed_diagnostics_preference() {
+        let root =
+            std::env::temp_dir().join(format!("arcticstrap-privacy-detail-{}", std::process::id()));
+        let store = DiagnosticStore::new(
+            &root,
+            PrivacyPreferences {
+                telemetry_opt_in: true,
+                include_detailed_diagnostics: false,
+            },
+        );
+        store
+            .record(
+                DiagnosticLevel::Error,
+                "network",
+                "failed",
+                "private detail",
+            )
+            .unwrap();
+
+        let payload = store.telemetry_payload().unwrap().unwrap();
+        let payload = String::from_utf8(payload).unwrap();
+        assert!(!payload.contains("private detail"));
+        assert!(payload.contains("Details excluded by privacy settings"));
         let _ = fs::remove_dir_all(root);
     }
 }

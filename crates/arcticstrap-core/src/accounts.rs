@@ -45,12 +45,26 @@ pub struct RobloxOAuthUserInfo {
     pub created_at: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountSessionTokens {
     pub access_token: String,
     pub refresh_token: Option<String>,
     #[serde(default)]
     pub expires_at_unix: Option<u64>,
+}
+
+impl std::fmt::Debug for AccountSessionTokens {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AccountSessionTokens")
+            .field("access_token", &"<redacted>")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("expires_at_unix", &self.expires_at_unix)
+            .finish()
+    }
 }
 
 pub struct RobloxOAuthAttempt {
@@ -63,6 +77,10 @@ pub struct RobloxOAuthAttempt {
 impl RobloxOAuthAttempt {
     pub fn authorization_url(&self) -> &str {
         &self.authorization_url
+    }
+
+    pub fn validate_redirect(&self, redirected_url: &str) -> FoundationResult<()> {
+        validate_callback_state(self, redirected_url)
     }
 }
 
@@ -79,12 +97,6 @@ struct OAuthTokenResponse {
     expires_in: Option<u64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AccountSelectionResult {
-    SelectedPlayerNotRunning,
-    SelectedPlayerSessionUnchanged,
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct AccountIndex {
@@ -98,6 +110,7 @@ struct AccountIndex {
 pub struct AccountStore {
     index_path: PathBuf,
     index: Mutex<AccountIndex>,
+    refresh_lock: tokio::sync::Mutex<()>,
 }
 
 impl AccountStore {
@@ -107,6 +120,7 @@ impl AccountStore {
         Ok(Self {
             index_path,
             index: Mutex::new(index),
+            refresh_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -205,6 +219,7 @@ impl AccountStore {
         user_id: &str,
         oauth: &RobloxOAuthClient,
     ) -> FoundationResult<AccountSessionTokens> {
+        let _refresh_guard = self.refresh_lock.lock().await;
         let current = self.tokens(user_id)?;
         let refresh_token = current.refresh_token.as_deref().ok_or_else(|| {
             FoundationError::Account("saved account has no OAuth refresh token".into())
@@ -272,7 +287,15 @@ impl AccountStore {
                 "Roblox account was not found".into(),
             ));
         }
-        let old_tokens = self.tokens(user_id)?;
+        let old_tokens = match self.tokens(user_id) {
+            Ok(tokens) => Some(tokens),
+            Err(FoundationError::Account(message))
+                if message == "saved Roblox OAuth credential was not found" =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
         delete_tokens(user_id)?;
         let previous = index.clone();
         index.accounts.remove(user_id);
@@ -281,17 +304,15 @@ impl AccountStore {
         }
         if let Err(error) = persist_index(&self.index_path, &index) {
             *index = previous;
-            let _ = save_tokens(user_id, &old_tokens);
+            if let Some(old_tokens) = old_tokens {
+                let _ = save_tokens(user_id, &old_tokens);
+            }
             return Err(error);
         }
         Ok(())
     }
 
-    pub fn select_account(
-        &self,
-        user_id: &str,
-        player_running: bool,
-    ) -> FoundationResult<AccountSelectionResult> {
+    pub fn select_account(&self, user_id: &str) -> FoundationResult<()> {
         let mut index = self.index.lock().unwrap_or_else(|error| error.into_inner());
         if !index.accounts.contains_key(user_id) {
             return Err(FoundationError::Account(
@@ -304,11 +325,7 @@ impl AccountStore {
             index.selected_user_id = previous;
             return Err(error);
         }
-        Ok(if player_running {
-            AccountSelectionResult::SelectedPlayerSessionUnchanged
-        } else {
-            AccountSelectionResult::SelectedPlayerNotRunning
-        })
+        Ok(())
     }
 }
 
@@ -375,48 +392,11 @@ impl RobloxOAuthClient {
         attempt: RobloxOAuthAttempt,
         redirected_url: &str,
     ) -> FoundationResult<(RobloxOAuthUserInfo, AccountSessionTokens)> {
-        let redirect = reqwest::Url::parse(redirected_url).map_err(|error| {
-            FoundationError::Account(format!("invalid OAuth callback URL: {error}"))
-        })?;
-        let configured_redirect = reqwest::Url::parse(&attempt.redirect_uri).map_err(|error| {
-            FoundationError::Account(format!("invalid configured redirect: {error}"))
-        })?;
-        if redirect.origin().ascii_serialization()
-            != configured_redirect.origin().ascii_serialization()
-            || redirect.path() != configured_redirect.path()
-        {
-            return Err(FoundationError::Account(
-                "OAuth callback did not match the configured redirect URI".into(),
-            ));
-        }
-        let mut params = HashMap::new();
-        for (key, value) in redirect.query_pairs() {
-            if params
-                .insert(key.into_owned(), value.into_owned())
-                .is_some()
-            {
-                return Err(FoundationError::Account(
-                    "OAuth callback contained duplicate parameters".into(),
-                ));
-            }
-        }
-        if params.get("state") != Some(&attempt.state) {
-            return Err(FoundationError::Account(
-                "OAuth state did not match; authorization was rejected".into(),
-            ));
-        }
-        if params.contains_key("error") {
-            return Err(FoundationError::Account(
-                "Roblox OAuth authorization was declined or failed".into(),
-            ));
-        }
-        let code = params.get("code").ok_or_else(|| {
-            FoundationError::Account("OAuth callback did not contain an authorization code".into())
-        })?;
+        let code = callback_code(&attempt, redirected_url)?;
         let form = form_encode(&[
             ("grant_type", "authorization_code"),
             ("client_id", &self.client_id),
-            ("code", code),
+            ("code", &code),
             ("code_verifier", &attempt.code_verifier),
             ("redirect_uri", &attempt.redirect_uri),
         ]);
@@ -517,6 +497,69 @@ impl RobloxOAuthClient {
     }
 }
 
+fn callback_code(attempt: &RobloxOAuthAttempt, redirected_url: &str) -> FoundationResult<String> {
+    validate_callback_state(attempt, redirected_url)?;
+    let redirect = reqwest::Url::parse(redirected_url)
+        .map_err(|_| FoundationError::Account("invalid OAuth callback URL".into()))?;
+    let mut code = None;
+    let mut failed = false;
+    for (key, value) in redirect.query_pairs() {
+        match key.as_ref() {
+            "code" => {
+                if code.replace(value.into_owned()).is_some() {
+                    return Err(FoundationError::Account(
+                        "OAuth callback contained duplicate parameters".into(),
+                    ));
+                }
+            }
+            "error" => failed = true,
+            _ => {}
+        }
+    }
+    if failed {
+        return Err(FoundationError::Account(
+            "Roblox OAuth authorization was declined or failed".into(),
+        ));
+    }
+    code.filter(|code| !code.trim().is_empty()).ok_or_else(|| {
+        FoundationError::Account("OAuth callback did not contain an authorization code".into())
+    })
+}
+
+fn validate_callback_state(
+    attempt: &RobloxOAuthAttempt,
+    redirected_url: &str,
+) -> FoundationResult<()> {
+    let redirect = reqwest::Url::parse(redirected_url)
+        .map_err(|_| FoundationError::Account("invalid OAuth callback URL".into()))?;
+    let configured_redirect = reqwest::Url::parse(&attempt.redirect_uri)
+        .map_err(|_| FoundationError::Account("invalid configured OAuth redirect URI".into()))?;
+    if redirect.origin().ascii_serialization() != configured_redirect.origin().ascii_serialization()
+        || redirect.path() != configured_redirect.path()
+        || !redirect.username().is_empty()
+        || redirect.password().is_some()
+        || redirect.fragment().is_some()
+    {
+        return Err(FoundationError::Account(
+            "OAuth callback did not match the configured redirect URI".into(),
+        ));
+    }
+    let mut state = None;
+    for (key, value) in redirect.query_pairs() {
+        if key == "state" && state.replace(value.into_owned()).is_some() {
+            return Err(FoundationError::Account(
+                "OAuth callback contained duplicate state parameters".into(),
+            ));
+        }
+    }
+    if state.as_deref() != Some(attempt.state.as_str()) {
+        return Err(FoundationError::Account(
+            "OAuth state did not match; authorization was rejected".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn form_encode(fields: &[(&str, &str)]) -> String {
     fields
         .iter()
@@ -583,112 +626,6 @@ fn secure_random(_: usize) -> FoundationResult<Vec<u8>> {
     Err(FoundationError::Account(
         "secure OAuth account authorization is currently supported only on Windows".into(),
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn oauth_form_values_are_encoded() {
-        assert_eq!(
-            form_encode(&[("code", "a b+c"), ("state", "x/y")]),
-            "code=a%20b%2Bc&state=x%2Fy"
-        );
-    }
-
-    #[test]
-    fn base64url_omits_padding_and_uses_url_alphabet() {
-        assert_eq!(base64_url(b"f"), "Zg");
-        assert_eq!(base64_url(b"fo"), "Zm8");
-        assert_eq!(base64_url(b"foo"), "Zm9v");
-    }
-
-    #[test]
-    fn oauth_userinfo_maps_stable_id_and_public_names() {
-        let info: RobloxOAuthUserInfo = serde_json::from_str(
-            r#"{"sub":"123","preferred_username":"user","nickname":"Player","picture":null}"#,
-        )
-        .unwrap();
-        assert_eq!(info.sub, "123");
-        assert_eq!(info.preferred_username.as_deref(), Some("user"));
-        assert_eq!(info.nickname.as_deref(), Some("Player"));
-    }
-
-    #[test]
-    fn account_index_contains_only_public_profile_metadata() {
-        let path = std::env::temp_dir().join(format!(
-            "arcticstrap-account-index-{}.json",
-            std::process::id()
-        ));
-        let mut index = AccountIndex::default();
-        index.accounts.insert(
-            "123".into(),
-            RobloxAccountProfile {
-                user_id: "123".into(),
-                username: "user".into(),
-                display_name: "Player".into(),
-                avatar_url: None,
-                created_at: None,
-                added_at: 1,
-                credential_state: AccountCredentialState::Ready,
-            },
-        );
-        persist_index(&path, &index).unwrap();
-        let stored = fs::read_to_string(&path).unwrap();
-        assert!(!stored.contains("access_token"));
-        assert!(!stored.contains("refresh_token"));
-        assert_eq!(load_index(&path).unwrap().accounts.len(), 1);
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(path.with_extension("json.bak"));
-    }
-
-    #[test]
-    fn selecting_account_does_not_claim_to_switch_player_session() {
-        let path = std::env::temp_dir().join(format!(
-            "arcticstrap-account-select-{}.json",
-            std::process::id()
-        ));
-        let profile = RobloxAccountProfile {
-            user_id: "123".into(),
-            username: "user".into(),
-            display_name: "Player".into(),
-            avatar_url: None,
-            created_at: None,
-            added_at: 1,
-            credential_state: AccountCredentialState::Ready,
-        };
-        let index = AccountIndex {
-            accounts: HashMap::from([("123".into(), profile)]),
-            selected_user_id: None,
-        };
-        let store = AccountStore {
-            index_path: path.clone(),
-            index: Mutex::new(index),
-        };
-        assert_eq!(
-            store.select_account("123", true).unwrap(),
-            AccountSelectionResult::SelectedPlayerSessionUnchanged
-        );
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(path.with_extension("json.bak"));
-    }
-
-    #[test]
-    fn invalid_token_http_responses_require_reauthentication() {
-        assert!(requires_reauthentication(&FoundationError::HttpStatus {
-            status: 401,
-            url: "https://apis.roblox.com/oauth/v1/token".into(),
-        }));
-        assert!(requires_reauthentication(&FoundationError::HttpStatus {
-            status: 400,
-            url: "https://apis.roblox.com/oauth/v1/token".into(),
-        }));
-        assert!(!requires_reauthentication(&FoundationError::HttpStatus {
-            status: 500,
-            url: "https://apis.roblox.com/oauth/v1/token".into(),
-        }));
-    }
 }
 
 fn load_index(path: &Path) -> FoundationResult<AccountIndex> {
@@ -933,6 +870,8 @@ mod windows_credentials {
         let success = unsafe { CredDeleteW(target_wide.as_ptr(), 1, 0) } != 0;
         if success {
             Ok(())
+        } else if std::io::Error::last_os_error().raw_os_error() == Some(1168) {
+            Ok(())
         } else {
             Err(FoundationError::Account(
                 "Windows Credential Manager could not remove the OAuth credential".into(),
@@ -954,4 +893,166 @@ fn read_secret(target: &str) -> FoundationResult<Vec<u8>> {
 #[cfg(target_os = "windows")]
 fn delete_tokens(user_id: &str) -> FoundationResult<()> {
     windows_credentials::delete(&credential_target(user_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oauth_form_values_are_encoded() {
+        assert_eq!(
+            form_encode(&[("code", "a b+c"), ("state", "x/y")]),
+            "code=a%20b%2Bc&state=x%2Fy"
+        );
+    }
+
+    #[test]
+    fn base64url_omits_padding_and_uses_url_alphabet() {
+        assert_eq!(base64_url(b"f"), "Zg");
+        assert_eq!(base64_url(b"fo"), "Zm8");
+        assert_eq!(base64_url(b"foo"), "Zm9v");
+    }
+
+    #[test]
+    fn account_token_debug_output_is_redacted() {
+        let tokens = AccountSessionTokens {
+            access_token: "access-secret".into(),
+            refresh_token: Some("refresh-secret".into()),
+            expires_at_unix: Some(10),
+        };
+        let debug = format!("{tokens:?}");
+        assert!(!debug.contains("access-secret"));
+        assert!(!debug.contains("refresh-secret"));
+        assert!(debug.contains("<redacted>"));
+    }
+
+    #[test]
+    fn oauth_userinfo_maps_stable_id_and_public_names() {
+        let info: RobloxOAuthUserInfo = serde_json::from_str(
+            r#"{"sub":"123","preferred_username":"user","nickname":"Player","picture":null}"#,
+        )
+        .unwrap();
+        assert_eq!(info.sub, "123");
+        assert_eq!(info.preferred_username.as_deref(), Some("user"));
+        assert_eq!(info.nickname.as_deref(), Some("Player"));
+    }
+
+    #[test]
+    fn account_index_contains_only_public_profile_metadata() {
+        let path = std::env::temp_dir().join(format!(
+            "arcticstrap-account-index-{}.json",
+            std::process::id()
+        ));
+        let mut index = AccountIndex::default();
+        index.accounts.insert(
+            "123".into(),
+            RobloxAccountProfile {
+                user_id: "123".into(),
+                username: "user".into(),
+                display_name: "Player".into(),
+                avatar_url: None,
+                created_at: None,
+                added_at: 1,
+                credential_state: AccountCredentialState::Ready,
+            },
+        );
+        persist_index(&path, &index).unwrap();
+        let stored = fs::read_to_string(&path).unwrap();
+        assert!(!stored.contains("access_token"));
+        assert!(!stored.contains("refresh_token"));
+        assert_eq!(load_index(&path).unwrap().accounts.len(), 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("json.bak"));
+    }
+
+    #[test]
+    fn selecting_account_updates_profile_without_authenticating_player() {
+        let path = std::env::temp_dir().join(format!(
+            "arcticstrap-account-select-{}.json",
+            std::process::id()
+        ));
+        let profile = RobloxAccountProfile {
+            user_id: "123".into(),
+            username: "user".into(),
+            display_name: "Player".into(),
+            avatar_url: None,
+            created_at: None,
+            added_at: 1,
+            credential_state: AccountCredentialState::Ready,
+        };
+        let index = AccountIndex {
+            accounts: HashMap::from([("123".into(), profile)]),
+            selected_user_id: None,
+        };
+        let store = AccountStore {
+            index_path: path.clone(),
+            index: Mutex::new(index),
+            refresh_lock: tokio::sync::Mutex::new(()),
+        };
+        store.select_account("123").unwrap();
+        assert_eq!(store.selected_account().unwrap().user_id, "123");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("json.bak"));
+    }
+
+    #[test]
+    fn invalid_token_http_responses_require_reauthentication() {
+        assert!(requires_reauthentication(&FoundationError::HttpStatus {
+            status: 401,
+            url: "https://apis.roblox.com/oauth/v1/token".into(),
+        }));
+        assert!(requires_reauthentication(&FoundationError::HttpStatus {
+            status: 400,
+            url: "https://apis.roblox.com/oauth/v1/token".into(),
+        }));
+        assert!(!requires_reauthentication(&FoundationError::HttpStatus {
+            status: 500,
+            url: "https://apis.roblox.com/oauth/v1/token".into(),
+        }));
+    }
+
+    #[test]
+    fn oauth_callback_validation_requires_state_and_accepts_denial_redirects() {
+        let attempt = RobloxOAuthAttempt {
+            authorization_url: String::new(),
+            redirect_uri: "http://127.0.0.1:43829/callback".into(),
+            state: "expected-state".into(),
+            code_verifier: "verifier".into(),
+        };
+        let denied = "http://127.0.0.1:43829/callback?error=access_denied&state=expected-state";
+
+        assert!(attempt.validate_redirect(denied).is_ok());
+        assert!(callback_code(&attempt, denied).is_err());
+        assert!(attempt
+            .validate_redirect("http://127.0.0.1:43829/callback?code=abc&state=other")
+            .is_err());
+        assert!(attempt
+            .validate_redirect("http://127.0.0.1:43830/callback?code=abc&state=expected-state")
+            .is_err());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_credential_manager_round_trips_and_deletes_test_data() {
+        let target = format!(
+            "arcticStrap.Test.{}.{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let secret = b"arcticstrap credential manager test value";
+
+        let round_trip = windows_credentials::write(&target, secret)
+            .and_then(|()| windows_credentials::read(&target))
+            .map(|stored| stored == secret);
+        let deleted = windows_credentials::delete(&target);
+        let deleted_again = windows_credentials::delete(&target);
+
+        assert!(round_trip.is_ok_and(|matches| matches));
+        assert!(deleted.is_ok());
+        assert!(deleted_again.is_ok());
+    }
 }

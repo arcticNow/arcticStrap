@@ -119,12 +119,15 @@ impl ApplicationRuntime {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         for index in 0..services.len() {
+            started_services[index] = true;
             let start_result = services[index].start();
             if let Err(error) = start_result {
                 let failed_service_name = services[index].name().to_owned();
                 let mut cleanup_errors = Vec::new();
                 if let Err(cleanup_error) = services[index].shutdown() {
                     cleanup_errors.push(format!("{failed_service_name}: {cleanup_error}"));
+                } else {
+                    started_services[index] = false;
                 }
                 for previous_index in (0..index).rev() {
                     if started_services[previous_index] {
@@ -154,7 +157,6 @@ impl ApplicationRuntime {
                     message,
                 });
             }
-            started_services[index] = true;
         }
 
         *self
@@ -343,6 +345,43 @@ mod tests {
         assert!(runtime.start().is_err());
         runtime.shutdown().unwrap();
         assert_eq!(*shutdowns.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn failed_start_cleanup_is_retried_during_shutdown() {
+        struct RetryCleanup(Arc<Mutex<usize>>);
+
+        impl ApplicationService for RetryCleanup {
+            fn name(&self) -> &str {
+                "retry-cleanup"
+            }
+
+            fn start(&mut self) -> FoundationResult<()> {
+                Err(FoundationError::Configuration("partial start".into()))
+            }
+
+            fn shutdown(&mut self) -> FoundationResult<()> {
+                let mut attempts = self.0.lock().unwrap();
+                *attempts += 1;
+                if *attempts == 1 {
+                    Err(FoundationError::Configuration(
+                        "first cleanup failed".into(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let runtime = ApplicationRuntime::new(ApplicationConfig::default());
+        let attempts = Arc::new(Mutex::new(0));
+        runtime
+            .register_service(Box::new(RetryCleanup(attempts.clone())))
+            .unwrap();
+
+        assert!(runtime.start().is_err());
+        assert!(runtime.shutdown().is_ok());
+        assert_eq!(*attempts.lock().unwrap(), 2);
     }
 
     #[test]

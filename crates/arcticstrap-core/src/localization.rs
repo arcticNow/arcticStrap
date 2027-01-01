@@ -213,8 +213,8 @@ mod tests {
     #[test]
     fn decimal_formatting_works() {
         let localization = Localization::default();
-        assert_eq!(localization.format_decimal(3.14159, 2), "3.14");
-        assert_eq!(localization.format_decimal(2.71828, 3), "2.718");
+        assert_eq!(localization.format_decimal(12.3456, 2), "12.35");
+        assert_eq!(localization.format_decimal(9.87654, 3), "9.877");
     }
 
     #[test]
@@ -233,8 +233,8 @@ mod tests {
             locale: "fr-FR".to_owned(),
         });
         localization.add_catalog("fr-FR", [("status.loading", "Chargement...")]);
-        assert_eq!(localization.format_decimal(3.14159, 2), "3,14");
-        assert_eq!(localization.format_decimal(2.71828, 3), "2,718");
+        assert_eq!(localization.format_decimal(12.3456, 2), "12,35");
+        assert_eq!(localization.format_decimal(9.87654, 3), "9,877");
     }
 
     #[test]
